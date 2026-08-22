@@ -2233,6 +2233,152 @@ class TestParsingEdges(unittest.TestCase):
                                           '\\frac{13}{15}')['verdict'], 'yes')
 
 
+#: cell 7 of the user's int1.ipynb, in the four spellings the live runs used.
+LEIBNIZ_BODY = '\\int_{0}^{x^{2}}\\sqrt{1+t^{2}}\\,dt'
+LEIBNIZ_GOAL = '\\frac  {d} {dx}\\int_{0}^{x^{2}}\\sqrt{{1}+t^{2}}dt'
+LEIBNIZ_BRACKETED = ('\\frac{d}{dx}\\left(\\int_{0}^{x^{2}}'
+                     '\\sqrt{1+t^{2}}\\,dt\\right)')
+LEIBNIZ_VERBATIM = '\\frac{d}{dx}\\int_{0}^{x^{2}}\\sqrt{1+t^{2}}\\,dt'
+#: cell 8 of the same notebook
+LEIBNIZ_BODY8 = '\\int_{\\sin x}^{\\cos x}\\cos\\left(\\pi t^{2}\\right)\\,dt'
+LEIBNIZ_GOAL8 = ('\\frac  {d} {dx}\\int_{\\sin x}^{\\cos x}'
+                 '\\cos\\left ( \\pi t^{2} \\right )dt')
+
+
+class TestLeibnizGoalClosure(unittest.TestCase):
+    """A `differentiate` step answers a `d/dx`-spelled ask.
+
+    `diff` is the ONE binder-valued tactic whose EXPR argument is the
+    operand rather than the binder expression, so a model following its
+    rendered signature calls it on the integral itself — and every one of
+    those calls was refused at designation until the closure vocabulary
+    learned the goal's own reading convention.  Positives are the live
+    shapes; the negatives are what keeps the entry from being a false
+    designation (a checked value presented as the value of a derivative it
+    is not).
+    """
+
+    def _steps(self, *records):
+        book = ledger_module.Ledger()
+        out = []
+        for record in records:
+            self.assertTrue(record['ok'], record.get('error'))
+            out.append(book.record(record))
+        return book.steps, out[-1]['id']
+
+    def _closes(self, goal, *records):
+        from expr_commands import _chains_to_goal
+        steps, final = self._steps(*records)
+        return _chains_to_goal(steps, final, goal)
+
+    # ------------------------------------------------------------------
+    # positives — every one of these is a correct invocation refused today
+    def test_body_spelling_closes_the_leibniz_goal(self):
+        # the live cell-7 call: diff's own signature takes the operand
+        self.assertTrue(self._closes(
+            LEIBNIZ_GOAL, Differentiation.differentiate(LEIBNIZ_BODY, 'x')))
+
+    def test_body_then_expand_still_closes(self):
+        # the run continued past its refusal by expanding the value; the
+        # entry fires at the differentiate NODE, not only at the endpoint
+        first = Differentiation.differentiate(LEIBNIZ_BODY, 'x')
+        self.assertTrue(self._closes(
+            LEIBNIZ_GOAL, first, Core.expand(first['result'])))
+
+    def test_bracketed_operator_spelling_closes(self):
+        # the near-miss that predicts run variance: `\left(...\right)` is
+        # NOT same_expression to the goal, and needs no bracket-peeling
+        # anywhere — derivative_operator_parts peels its own operand
+        self.assertFalse(P.same_expression(LEIBNIZ_BRACKETED, LEIBNIZ_GOAL))
+        self.assertTrue(self._closes(
+            LEIBNIZ_GOAL,
+            Differentiation.differentiate(LEIBNIZ_BRACKETED, 'x')))
+
+    def test_verbatim_spelling_is_unchanged(self):
+        # the control: this one closed through same_expression before the
+        # entry existed and must keep closing through it
+        self.assertTrue(self._closes(
+            LEIBNIZ_GOAL,
+            Differentiation.differentiate(LEIBNIZ_VERBATIM, 'x')))
+
+    def test_cell_eight_body_then_expand_closes(self):
+        first = Differentiation.differentiate(LEIBNIZ_BODY8, 'x')
+        self.assertTrue(self._closes(
+            LEIBNIZ_GOAL8, first, Core.expand(first['result'])))
+
+    def test_plain_leibniz_goal_closes(self):
+        # nothing about the entry is integral-specific
+        self.assertTrue(self._closes(
+            '\\frac{d}{dx} x^{3}',
+            Differentiation.differentiate('x^{3}', 'x')))
+
+    def test_differential_in_numerator_goal_closes(self):
+        # the reader's other form, so the two spellings of one ask agree
+        self.assertTrue(self._closes(
+            '\\frac{d x^{3}}{dx}',
+            Differentiation.differentiate('x^{3}', 'x')))
+
+    # ------------------------------------------------------------------
+    # negatives — each one is a false designation the entry must refuse
+    def test_a_different_integrand_does_not_close(self):
+        self.assertFalse(self._closes(
+            LEIBNIZ_GOAL, Differentiation.differentiate(
+                '\\int_{0}^{x^{2}}\\sqrt{1+t^{3}}\\,dt', 'x')))
+
+    def test_a_different_upper_bound_does_not_close(self):
+        self.assertFalse(self._closes(
+            LEIBNIZ_GOAL, Differentiation.differentiate(
+                '\\int_{0}^{x^{3}}\\sqrt{1+t^{2}}\\,dt', 'x')))
+
+    def test_a_different_operand_does_not_close(self):
+        self.assertFalse(self._closes(
+            '\\frac{d}{dx} x^{3}',
+            Differentiation.differentiate('x^{2}', 'x')))
+
+    def test_the_wrong_variable_does_not_close(self):
+        # the binder's own datum: d/dy x^3 is not d/dx x^3
+        self.assertFalse(self._closes(
+            '\\frac{d}{dx} x^{3}',
+            Differentiation.differentiate('x^{3}', 'y')))
+
+    def test_the_bare_integrand_does_not_close(self):
+        # `establishes` still governs: no checked step consumed the bounds,
+        # so a chain rooted at the integrand can reach any number its
+        # algebra allows
+        self.assertFalse(self._closes(
+            LEIBNIZ_GOAL,
+            Differentiation.differentiate('\\sqrt{1+x^{2}}', 'x')))
+
+    def test_one_derivative_does_not_close_a_second_derivative_goal(self):
+        # the step's operand reads as `\frac{d}{dx} x^3`; the goal wraps
+        # THAT, so the step's value (3x^2) is not the goal's (6x)
+        self.assertFalse(self._closes(
+            '\\frac{d}{dx}\\frac{d}{dx} x^{3}',
+            Differentiation.differentiate('\\frac{d}{dx} x^{3}', 'x')))
+
+    def test_a_chain_rooted_off_the_operand_does_not_close(self):
+        # a differentiate step is downstream, but what it differentiated is
+        # a respelling no checked step tied back to the goal's operand
+        rooted = Core.expand(LEIBNIZ_BODY)
+        self.assertTrue(rooted['ok'], rooted.get('error'))
+        self.assertFalse(self._closes(
+            LEIBNIZ_GOAL, rooted,
+            Differentiation.differentiate(rooted['result'], 'x')))
+
+    def test_a_non_differentiate_step_never_closes_a_leibniz_goal(self):
+        # the op is load-bearing: the same value from a step that merely
+        # MENTIONS the operand is not the derivative being taken
+        self.assertFalse(self._closes(
+            LEIBNIZ_GOAL, Core.expand(LEIBNIZ_BODY)))
+
+    def test_a_plain_goal_is_unaffected_by_the_entry(self):
+        # nothing changes where the goal carries no operator to read
+        from expr_commands import _chains_to_goal
+        steps, final = self._steps(
+            Differentiation.differentiate('x^{3}', 'x'))
+        self.assertFalse(_chains_to_goal(steps, final, '\\sin x'))
+
+
 class TestIntegration(unittest.TestCase):
     def ok(self, rec):
         self.assertTrue(rec['ok'], rec.get('error'))

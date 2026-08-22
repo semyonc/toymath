@@ -1591,6 +1591,136 @@ class TestScriptedAgent(unittest.TestCase):
         self.assertNotIn('integrate_by_parts_close',
                          [s['op'] for s in res['steps']])
 
+    # ---- a d/dx-spelled ask answered by the differentiate step ----
+
+    #: cell 7 of the user's int1.ipynb and the goal `int!` renders for it.
+    FTC_BODY = '\\int_{0}^{x^{2}}\\sqrt{1+t^{2}}\\,dt'
+    FTC_GOAL = '\\frac  {d} {dx}\\int_{0}^{x^{2}}\\sqrt{{1}+t^{2}}dt'
+    FTC_BRACKETED = ('\\frac{d}{dx}\\left(\\int_{0}^{x^{2}}'
+                     '\\sqrt{1+t^{2}}\\,dt\\right)')
+    FTC_VERBATIM = '\\frac{d}{dx}\\int_{0}^{x^{2}}\\sqrt{1+t^{2}}\\,dt'
+    FTC_VALUE = '2x \\sqrt{x^{4}+1}'
+
+    #: THE LIVE CELL-7 TRANSCRIPT (Codex, 2026-08-21): diff on the body
+    #: verifies, `set_result` is refused, the model expands and retries,
+    #: refused again, respells the ask with `\left(...\right)` and retries.
+    #: Every call is green; the run ended in prose with no result.
+    FTC_CELL7 = [
+        [tool_call('load_skill', {'skill': 'differentiation'}, 'c0')],
+        [tool_call('diff', {'expr': FTC_BODY, 'var': 'x'}, 'c1')],
+        [tool_call('set_result', {'expr': FTC_VALUE}, 'c2')],
+        [tool_call('expand', {'expr': FTC_VALUE}, 'c3')],
+        [tool_call('set_result', {'expr': FTC_VALUE}, 'c4')],
+        [tool_call('diff', {'expr': FTC_BRACKETED, 'var': 'x'}, 'c5')],
+        [tool_call('set_result', {'expr': FTC_VALUE}, 'c6')],
+        [message('The derivative is 2x sqrt(x^4+1).')],
+    ]
+
+    #: cell 8 of the same notebook, whose run stopped after four calls
+    FTC_CELL8 = [
+        [tool_call('load_skill', {'skill': 'differentiation'}, 'c0')],
+        [tool_call('diff', {'expr': '\\int_{\\sin x}^{\\cos x}'
+                                    '\\cos\\left(\\pi t^{2}\\right)\\,dt',
+                            'var': 'x'}, 'c1')],
+        [tool_call('set_result',
+                   {'expr': '-\\cos\\left(\\pi \\cos^{2}x\\right) \\sin x'
+                            '-\\cos\\left(\\pi \\sin^{2}x\\right) \\cos x'},
+                   'c2')],
+        [message('done')],
+    ]
+
+    def test_the_live_ftc_cell_now_designates_its_value(self):
+        # THE DEFECT (live n=2): `diff`'s rendered signature takes the
+        # OPERAND, so the model calls it on the integral - and until the
+        # closure vocabulary read the goal's own Leibniz convention, that
+        # correct invocation was refused FIVE times with "value is
+        # established but its step is not connected to the requested
+        # expression by a checked chain". The cell printed "int! produced
+        # no result" while its answer sat verified in the ledger.
+        ledger = Ledger()
+        res = run_instruction(
+            self.FTC_GOAL, ledger=ledger,
+            model=ScriptedModel([list(t) for t in self.FTC_CELL7]),
+            chain_goal=self.FTC_GOAL)
+        self.assertTrue(res['ok'], res.get('error'))
+        self.assertEqual(res['final_result'], self.FTC_VALUE)
+        self.assertEqual(res['final_provenance']['status'], 'verified')
+        # the run retried three times, so the accepted designation is the
+        # LAST one - the respelled `\left(...\right)` call, which the same
+        # entry closes because the reader peels its own operand
+        designated = {s['id']: s for s in res['steps']}[
+            res['final_provenance']['step']]
+        self.assertEqual(designated['op'], 'differentiate')
+        self.assertEqual(designated['input'], self.FTC_BRACKETED)
+        # the ledger is untouched by any of this: no new step, no new leg
+        self.assertEqual([s['op'] for s in res['steps']],
+                         ['differentiate', 'expand', 'differentiate'])
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_the_live_ftc_cell_eight_designates_from_the_body_call(self):
+        ledger = Ledger()
+        res = run_instruction(
+            '\\frac  {d} {dx}\\int_{\\sin x}^{\\cos x}'
+            '\\cos\\left ( \\pi t^{2} \\right )dt', ledger=ledger,
+            model=ScriptedModel([list(t) for t in self.FTC_CELL8]),
+            chain_goal='\\frac  {d} {dx}\\int_{\\sin x}^{\\cos x}'
+                       '\\cos\\left ( \\pi t^{2} \\right )dt')
+        self.assertTrue(res['ok'], res.get('error'))
+        self.assertEqual(res['final_provenance']['status'], 'verified')
+        self.assertEqual(res['final_provenance']['step'], 's1')
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_the_verbatim_ftc_spelling_is_unchanged(self):
+        # the control: this spelling closed through `same_expression`
+        # before the entry existed, and both committed baseline greens
+        # used it. Nothing about it may move.
+        ledger = Ledger()
+        res = run_instruction(
+            self.FTC_GOAL, ledger=ledger,
+            model=ScriptedModel([
+                [tool_call('load_skill', {'skill': 'differentiation'}, 'c0')],
+                [tool_call('diff', {'expr': self.FTC_VERBATIM,
+                                    'var': 'x'}, 'c1')],
+                [tool_call('set_result', {'expr': self.FTC_VALUE}, 'c2')],
+                [message('done')]]),
+            chain_goal=self.FTC_GOAL)
+        self.assertEqual(res['final_result'], self.FTC_VALUE)
+        self.assertEqual(res['final_provenance']['step'], 's1')
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_the_differentiated_body_is_not_a_stated_premise(self):
+        # the presentation consequence of designating a body-rooted chain:
+        # the body is the step's input and no step produced it, so without
+        # the goal's reader the cell reports its own subject as a given.
+        res = run_instruction(
+            self.FTC_GOAL, ledger=Ledger(),
+            model=ScriptedModel([
+                [tool_call('load_skill', {'skill': 'differentiation'}, 'c0')],
+                [tool_call('diff', {'expr': self.FTC_BODY, 'var': 'x'}, 'c1')],
+                [tool_call('set_result', {'expr': self.FTC_VALUE}, 'c2')],
+                [message('done')]]),
+            chain_goal=self.FTC_GOAL)
+        self.assertEqual(res['final_result'], self.FTC_VALUE)
+        self.assertEqual(res['premises'], [])
+
+    def test_a_value_about_another_integral_is_still_refused(self):
+        # the entry admits a derivative of the goal's OPERAND and nothing
+        # else: same shape, different upper bound, still disconnected.
+        res = run_instruction(
+            self.FTC_GOAL, ledger=Ledger(),
+            model=ScriptedModel([
+                [tool_call('load_skill', {'skill': 'differentiation'}, 'c0')],
+                [tool_call('diff', {'expr': '\\int_{0}^{x^{3}}'
+                                            '\\sqrt{1+t^{2}}\\,dt',
+                                    'var': 'x'}, 'c1')],
+                [tool_call('set_result',
+                           {'expr': '3x^{2} \\sqrt{x^{6}+1}'}, 'c2')],
+                [message('done')]]),
+            chain_goal=self.FTC_GOAL)
+        self.assertIsNone(res['final_result'])
+        self.assertEqual(res['final_provenance']['method'],
+                         'last-step-disconnected')
+
     def test_an_abandoned_marker_does_not_leak_into_later_runs(self):
         # live: one cell ended open with its branch marker still pending,
         # and every later cell in the notebook was refused for not

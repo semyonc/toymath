@@ -440,6 +440,26 @@ if isinstance(n, IntegerValue): ...
   and `equal_exprs` equates the spellings, so composite glue, chain linkage,
   the FTC door's re-differentiation, and replay of older ledgers are all
   unaffected (each measured, not inherited).
+- LANDMINE: `diff` is the ONE binder-valued tactic whose `EXPR` argument is
+  the OPERAND — every `limit_*`, `sum_*` and `integrate_*` takes the binder
+  expression itself. So a model following `diff`'s rendered signature on a
+  `\frac{d}{dx} X` ask calls it on `X`, and until gen 101 that correct
+  invocation could never be DESIGNATED: goal closure is expression-shaped,
+  and `d/dx X` restates `X` in no expression sense (`covers_goal` measured
+  False for every spelling of the live cells; a run was refused five times
+  with its answer sitting verified in the ledger). What closes such a goal
+  is a STEP, so the rule is OP-AWARE and lives in
+  `expr_commands._differentiate_establishes`, reached only from
+  `_chains_to_goal`. Do NOT express it by widening `covers_goal` or
+  `ledger._chain_links`: those are op-blind and feed `record_selection`,
+  provenance validation and branch topology, so a body↔`d/dx` "link" there
+  would change the ledger's chaining convention everywhere. And do NOT
+  reach for bracket-peeling for the `\left(...\right)` spelling — the
+  `\cos(x) y` capture landmine below forbids it and it is unnecessary:
+  `derivative_operator_parts` peels its own operand. That reader now has
+  THREE consumers (tactic, diff! inference, goal closure incl. the premise
+  line) and they must stay one function, or the checked step and the
+  closure claim could read the ask differently.
 - LANDMINE: function application is a READING CONVENTION over a flat P_LIST,
   not a DAG node, so an argument's grouping is the ONLY thing separating
   `\cos(x) y` from `\cos x y` (which evaluate to 0.449 and 0.990 at x=0.3,

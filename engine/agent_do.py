@@ -1316,11 +1316,31 @@ def _stated_premises(premises, chain_goal):
     task is not a given (live: a one-step FTC cell reported "rests on 1
     stated premise" naming its own d/dx input). Typed coefficients and
     other genuine givens never cover the goal, so they always survive;
-    with no goal to compare (plain do!), every premise stands."""
+    with no goal to compare (plain do!), every premise stands.
+
+    The OPERAND of a Leibniz-spelled goal is such a piece, and it needs
+    the goal's one reader to be seen at all: `covers_goal` reads
+    expressions, and `\\frac{d}{dx} X` restates X in no expression sense
+    (measured False for every spelling of the live cells).  Once a
+    `differentiate` step of the body closes such a goal, the body is the
+    step's input and no step produced it — so without this the cell that
+    motivated the docstring above reports its own subject as a given
+    whenever the model spells `diff`'s argument the way the signature
+    asks.  Same reader as the closure rule and the tactic
+    (`derivative_operator_parts`), so the premise line and the chain
+    cannot disagree about what the goal wraps."""
     if chain_goal is None:
         return premises
-    return [p for p in premises
-            if not primitives.covers_goal(p['input'], chain_goal)]
+    goal_derivative = primitives.derivative_operator_parts(chain_goal)
+    goal_operand = goal_derivative[1] if goal_derivative else None
+
+    def restates(premise):
+        if primitives.covers_goal(premise['input'], chain_goal):
+            return True
+        return (goal_operand is not None
+                and primitives.covers_goal(premise['input'], goal_operand))
+
+    return [p for p in premises if not restates(p)]
 
 
 def run_instruction(instruction, ledger=None, on_step=None, model=None,

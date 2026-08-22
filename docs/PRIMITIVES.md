@@ -527,8 +527,22 @@ writer, comparer, and replicator landmines.
   under the integral sign is not in the rule set — as is an unevaluated
   indefinite integral, which the derivative rules never reach across. The
   Leibniz operator spelling `\frac{d}{d x} (...)` is a reading convention
-  at the differentiate boundary (and diff! variable inference), not a
-  notation node; elsewhere it remains an ordinary fraction.
+  with exactly three consumers — the `differentiate` tactic, diff! variable
+  inference, and goal closure — not a notation node; elsewhere it remains an
+  ordinary fraction.
+- Goal closure is the third of those consumers because a command asked in
+  Leibniz notation is answered by a step, not by an expression. `diff` is
+  the one binder-valued tactic whose argument is the OPERAND rather than the
+  binder expression, so a model following its signature calls it on the
+  integral, and no expression predicate can see that the recorded input is
+  what the requested `d/dx` wraps. A `differentiate` step closes such a goal
+  when its recorded variable is the operator's and its operand covers the
+  goal's operand — nothing looser: the wrong variable, a chain rooted off
+  the operand, the bare integrand of a definite integral, and a
+  second-derivative ask all stay disconnected. It admits a step; it checks
+  no arithmetic, and the step it admits was already checked by the oracle.
+  All three consumers call the same reader, so what the tactic
+  differentiated and what the goal asked for cannot be read differently.
 - Matrix arithmetic is literal-only and cell-wise: the named tactics add,
   scale, multiply (ordered, exactly two factors), transpose, and take 2x2
   determinants of written-out matrices, delegating each cell to checked

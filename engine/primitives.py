@@ -835,11 +835,21 @@ def derivative_operator_parts(latex):
     integral's trailing differential is an ordinary product tail.  As
     there, a genuine variable named ``d`` is indistinguishable from the
     operator and the human reading wins (see
-    ``_split_trailing_differential``).  Only the derivative-taking
-    boundary — the ``differentiate`` tactic and the diff! variable
-    inference — consults this reader, so nothing else re-reads a
-    fraction; both consumers share this one function so the two
-    readings can never disagree."""
+    ``_split_trailing_differential``).
+
+    THREE consumers, and no fourth: the ``differentiate`` tactic, the
+    diff! variable inference, and GOAL CLOSURE — the last being both the
+    chain root test (``expr_commands._differentiate_establishes``) and the
+    premise line that must not report a Leibniz goal's own operand as a
+    given.  Nothing else re-reads a fraction.  Closure joined the set
+    because a command asked in this notation is answered by a STEP rather
+    than by an expression: `d/dx X` restates X in no expression sense, so
+    `covers_goal` measured False for every spelling of the live cells, and
+    the only thing that knows the connection is `differentiate` itself.
+    That is safe precisely because it is this same function: the operand
+    the tactic differentiated and the operand the goal wraps are read here,
+    once, so the checked step and the closure claim cannot disagree about
+    what was asked (the gen-68 span principle)."""
     try:
         sym, notation = parse_latex(latex)
     except PrimitiveError:
