@@ -2164,6 +2164,168 @@ class TestScriptedAgent(unittest.TestCase):
         self.assertEqual(len(res['steps']), 1)  # only this run's slice
 
 
+class TestRunScopedAssumptions(unittest.TestCase):
+    """A cell reports the conditions IT recorded, not the notebook's.
+
+    THE DEFECT (user's examples/int1.ipynb cell [10]): a bare `do!` that
+    stopped open after one assumption-free `limit_evaluate` step rendered
+    SIXTEEN conditions - every one recorded by cells 1-9 of the same shared
+    ledger - directly above its own "outcome: open, no certified result"
+    banner. Presentation only (nothing false is displayed), and the fourth
+    sighting of one rule: ledger state read at finalization must be scoped
+    to the reading run.
+    """
+
+    def setUp(self):
+        # ONE shared notebook ledger, seeded by an earlier cell exactly as a
+        # notebook seeds it: an off-spine `(a+b) \ne 0` and an on-spine
+        # `y \ne 0`, neither belonging to any run below.
+        self.ledger = Ledger()
+        seeded = self._run('solve for z', [
+            [tool_call('apply', {'equation': '(a+b)x=1', 'op': '/',
+                                 'arg': '(a+b)'}, 'c1')],
+            [tool_call('apply', {'equation': 'yz=2', 'op': '/',
+                                 'arg': 'y'}, 'c2')],
+            [tool_call('set_result', {'expr': 'z=\\frac{2}{y}'}, 'c3')],
+            [message('done')],
+        ])
+        # the CONTROL, and the behaviour that must not move: a designated
+        # run is spine-scoped, so its own abandoned branch's condition is
+        # already excluded while the session ledger carries both
+        self.assertEqual(self._texts(seeded), ['y \\ne 0'])
+        self.assertEqual(len(self.ledger.assumptions), 2)
+
+    def _run(self, instruction, script, **kw):
+        return run_instruction(
+            instruction, ledger=self.ledger, prewarm=False,
+            model=ScriptedModel([list(t) for t in script]), **kw)
+
+    @staticmethod
+    def _texts(res):
+        return [a['text'] for a in res['assumptions']]
+
+    def test_open_run_with_an_assumption_free_step_states_none(self):
+        # the reported cell [10] shape: one checked step that assumes
+        # nothing of its own, then an honest set_open
+        res = self._run(
+            'eval \\lim _{x \\rightarrow 0} x \\int_x^1 \\frac{\\cos t}'
+            '{t^2} d t', [
+                [tool_call('load_skill', {'skill': 'limits'}, 'c1')],
+                [tool_call('limit_evaluate', {
+                    'expr': '\\lim_{x \\to 0^{+}} x \\int_x^1 '
+                            '\\frac{\\cos t}{t^2}\\,dt',
+                    'value': '1'}, 'c2')],
+                [tool_call('set_open', {
+                    'reason': 'the two-sided limit is undefined; only the '
+                              'right-hand limit was certified'}, 'c3')],
+                [message('open')],
+            ])
+        self.assertEqual([s['op'] for s in res['steps']], ['limit_evaluate'])
+        self.assertEqual(res['final_provenance']['source'], 'open')
+        self.assertEqual(res['branch_topology']['spine'], [])
+        self.assertEqual(res['assumptions'], [])
+        # the session's own conditions are untouched - only the CELL's
+        # report is scoped
+        self.assertEqual(len(self.ledger.assumptions), 2)
+
+    def test_open_run_states_the_condition_it_recorded_and_no_other(self):
+        res = self._run('divide then stop', [
+            [tool_call('apply', {'equation': 'yw=5', 'op': '/',
+                                 'arg': 'y'}, 'c1')],
+            [tool_call('set_open', {'reason': 'cannot finish'}, 'c2')],
+            [message('open')],
+        ])
+        # its OWN y != 0 survives; the foreign (a+b) != 0 does not. Both are
+        # in the shared ledger, so a whole-ledger read cannot tell them apart
+        self.assertEqual(self._texts(res), ['y \\ne 0'])
+
+    def test_open_run_with_no_steps_states_nothing(self):
+        res = self._run('nothing at all', [
+            [tool_call('set_open', {'reason': 'no route'}, 'c1')],
+            [message('open')],
+        ])
+        self.assertEqual(res['steps'], [])
+        self.assertEqual(res['assumptions'], [])
+
+    def test_a_designated_chain_across_cells_keeps_the_older_condition(self):
+        # THE DIRECTION THAT MUST NOT BE "FIXED": a chain legitimately spans
+        # runs. This cell's step continues the seeded cell's result, so the
+        # spine spans both cells and `y \ne 0` - recorded by the OTHER run -
+        # still conditions this answer. Scoping the spine branch to the run
+        # would understate what a certified result assumes, which is worse
+        # than the presentation bleed this class fixes.
+        res = self._run('expand it', [
+            [tool_call('expand', {'expr': 'z=\\frac{2}{y}'}, 'c1')],
+            [tool_call('set_result', {'expr': 'z = \\frac{2}{y}'}, 'c2')],
+            [message('done')],
+        ])
+        self.assertEqual(res['final_provenance']['status'], 'verified')
+        self.assertEqual(res['branch_topology']['spine'], ['s2', 's3'])
+        self.assertEqual([s['id'] for s in res['steps']], ['s3'])
+        self.assertEqual(self._texts(res), ['y \\ne 0'])
+
+    def test_disconnected_fallback_still_states_nothing(self):
+        # DELIBERATE ASYMMETRY, left alone by user direction: a run whose
+        # last step does not reach the goal is `unverified` and shows NO
+        # conditions even though it recorded one. Pinned so a later round
+        # does not quietly "fix" it into the run-scoped shape.
+        res = self._run('solve it', [
+            [tool_call('apply', {'equation': 'wv=3', 'op': '/',
+                                 'arg': 'w'}, 'c1')],
+            [message('done')],
+        ], chain_goal='x^2-1=0')
+        prov = res['final_provenance']
+        self.assertEqual(prov['status'], 'unverified')
+        self.assertEqual(prov['method'], 'last-step-disconnected')
+        self.assertEqual([a['text'] for a in res['steps'][0]['assumptions']],
+                         ['w \\ne 0'])
+        self.assertEqual(res['assumptions'], [])
+
+    def test_an_open_run_does_not_relist_discharged_case_hypotheses(self):
+        # THE LANDMINE: a raw union of the run's step assumptions would ship
+        # `x > 0` AND `x < 0` as joint conditions after the assembly
+        # discharged them. The scoped list goes through the same
+        # `_chain_assumptions` the spine uses, so the discharge is preserved
+        # for an open run too.
+        inequality = '\\frac{1}{x} \\lt 2'
+        script = [[tool_call('load_skill', {'skill': 'equations'}, 'c0')]]
+        for i, (hypothesis, cleared, halved) in enumerate((
+                ('x \\gt 0', '1 \\lt 2x',
+                 '\\frac{1}{2} \\lt \\frac{2x}{2}'),
+                ('x \\lt 0', '1 \\gt 2x',
+                 '\\frac{1}{2} \\gt \\frac{2x}{2}'))):
+            applied = ('\\frac {1} {x} \\cdot \\left(x\\right) '
+                       + ('\\lt' if i == 0 else '\\gt')
+                       + ' 2 \\cdot \\left(x\\right)')
+            script += [
+                [tool_call('apply', {'equation': inequality, 'op': '*',
+                                     'arg': 'x',
+                                     'assuming': hypothesis}, f'a{i}')],
+                [tool_call('expand', {'expr': applied}, f'b{i}')],
+                [tool_call('apply', {'equation': cleared, 'op': '/',
+                                     'arg': '2'}, f'c{i}')],
+                [tool_call('expand', {'expr': halved}, f'd{i}')],
+            ]
+        script += [
+            [tool_call('cases_assemble', {
+                'target': inequality,
+                'union': 'x \\gt \\frac{1}{2} \\lor x \\lt 0',
+                'case_steps': ['s6', 's10']}, 'ca')],
+            [tool_call('set_open', {
+                'reason': 'the union is assembled but not simplified'}, 'so')],
+            [message('open')],
+        ]
+        res = self._run('solve the inequality by cases', script)
+        self.assertEqual(res['steps'][-1]['op'], 'cases_assemble')
+        self.assertEqual(res['final_provenance']['source'], 'open')
+        # both hypotheses really were recorded on this run's own steps
+        recorded = sorted({a['text'] for s in res['steps']
+                           for a in s.get('assumptions', [])})
+        self.assertEqual(recorded, ['x \\gt 0', 'x \\lt 0'])
+        self.assertEqual(res['assumptions'], [])
+        self.assertEqual(self.ledger.replay()['status'], 'verified')
+
+
 #: a committed positive fixture of the reduction record: the lexical matcher
 #: fires on it, so a run of it is handed the route in its initial
 #: instructions - which is the only thing the nudge may quote from.
@@ -4563,6 +4725,72 @@ class TestRunCancellation(unittest.TestCase):
         self.assertEqual(res['stop_nudge']['response'], 'none')
         self.assertEqual(ledger.replay()['status'], 'verified')
 
+    def _seeded_ledger(self):
+        """A shared notebook ledger an earlier cell left `y \\ne 0` in."""
+        ledger = Ledger()
+        run_instruction('solve for z', ledger=ledger, prewarm=False,
+                        model=ScriptedModel([
+                            [tool_call('apply', {'equation': 'yz=2',
+                                                 'op': '/',
+                                                 'arg': 'y'}, 'c1')],
+                            [tool_call('set_result',
+                                       {'expr': 'z=\\frac{2}{y}'}, 'c2')],
+                            [message('done')]]))
+        self.assertEqual([a['text'] for a in ledger.assumptions],
+                         ['y \\ne 0'])
+        return ledger
+
+    def _divide(self, request, equation, arg):
+        return json.loads(request.dispatcher.dispatch(
+            'run_tactic', {'tactic': 'apply',
+                           'arguments': [equation, '/', arg]}))
+
+    def test_a_stopped_cell_states_the_conditions_it_recorded(self):
+        ledger = self._seeded_ledger()
+
+        def run(request, handle):
+            self._divide(request, 'wv=3', 'w')
+            _thread.interrupt_main()
+            handle.stopped.wait(5)
+            return agent_base.AgentOutcome(final_text='never shown')
+
+        backend = self._backend(run)
+        with mock.patch.object(agent_do, 'resolve_backend',
+                               lambda **kwargs: backend):
+            res = run_instruction('divide it', ledger=ledger,
+                                  grace_period=0.5)
+        self.assertEqual(res['status'], 'interrupted')
+        # its own condition, and only its own: the earlier cell's `y \ne 0`
+        # is in the same shared ledger and must not be re-attributed here
+        self.assertEqual([a['text'] for a in res['assumptions']],
+                         ['w \\ne 0'])
+        self.assertEqual(res['partial_provenance']['method'], 'last-step')
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_a_stopped_cell_with_no_steps_states_nothing(self):
+        # MEASURED, and a second leak of the same shape: with no step of its
+        # own this run has no provenance, so `presentation_topology` falls
+        # back to the SHARED ledger's last selection and hands it a spine
+        # belonging entirely to the earlier cell. The report is scoped by
+        # what THIS run put on that spine - nothing - not by the spine.
+        ledger = self._seeded_ledger()
+
+        def run(request, handle):
+            _thread.interrupt_main()
+            handle.stopped.wait(5)
+            return agent_base.AgentOutcome(final_text='never shown')
+
+        backend = self._backend(run)
+        with mock.patch.object(agent_do, 'resolve_backend',
+                               lambda **kwargs: backend):
+            res = run_instruction('do nothing', ledger=ledger,
+                                  grace_period=0.5)
+        self.assertEqual(res['status'], 'interrupted')
+        self.assertEqual(res['steps'], [])
+        self.assertEqual(res['branch_topology']['spine'], ['s1'])
+        self.assertEqual(res['assumptions'], [])
+        self.assertIsNone(res['partial_result'])
+
     def test_interrupted_run_keeps_its_steps_and_chains_nothing(self):
         ledger = Ledger()
 
@@ -5886,6 +6114,37 @@ class TestMathShellDo(unittest.TestCase):
         self.assertEqual(self.shell.ledger.replay()['status'], 'verified')
         chained = self.shell.resolve_backrefs('[[6]]')
         self.assertIn('\\ln', chained)
+
+    def test_composite_subrun_states_only_its_own_conditions(self):
+        # CONTROL (green before and after the run-scoping fix): the composite
+        # union is a verbatim per-sub-run copy, so it inherits whatever the
+        # sub-run reports. It was never exposed to the session-wide bleed
+        # either - a sub-run that ends open is refused before the union is
+        # reached, so only DESIGNATED sub-runs ever reach it. Pinned so the
+        # union is not later "helpfully" widened to the shared ledger.
+        scripts = [
+            [[tool_call('apply', {'equation': 'yz=2', 'op': '/',
+                                  'arg': 'y'}, 'c1')],
+             [tool_call('set_result', {'expr': 'z=\\frac{2}{y}'}, 'c2')],
+             [message('done')]],
+            [[tool_call('load_skill', {'skill': 'integration'}, 'k1')],
+             [tool_call('integrate_power_rule', {'expr': 'x^2',
+                                                 'var': 'x'}, 'c3')],
+             [tool_call('set_result',
+                        {'expr': '\\frac {1} {3}x^{3} + C'}, 'c4')],
+             [message('done')]],
+        ]
+        with mock.patch.object(openrouter_backend, 'build_model',
+                               lambda model_name=None: ScriptedModel(
+                                   scripts.pop(0))):
+            self.shell.exec('do! solve for z', 1, add_to_history=True)
+            self.assertIn('\\ne 0', self._html())
+            del self.displays[:]
+            self.shell.exec('{int! x^2}', 2, add_to_history=True)
+        html = self._html()
+        self.assertNotIn('do! error', html)
+        self.assertNotIn('\\ne 0', html)
+        self.assertEqual(self.shell.ledger.replay()['status'], 'verified')
 
     def test_do_missing_backref_fails_fast(self):
         called = []

@@ -264,7 +264,14 @@ left unresolved rather than awaiting continuation. A concluded claim or the
 latest selection determines the displayed spine. Markdown and notebook output
 collapse each marker-classified off-spine route behind its source and reason,
 while retaining every checked step in an expandable body; assumptions from a
-dead route do not condition the selected final result. Exploration topology
+dead route do not condition the selected final result. A run's assumptions
+line is scoped like its premise report: a run that reaches the displayed
+spine states the conditions of the whole chain its answer rests on, including
+those of an earlier cell's steps it continued from, while a run that reaches
+no chain of its own — one that ended open, was stopped, or had every call
+refused — states only what its own steps recorded, rather than the shared
+ledger's whole accumulated list. Case hypotheses a `cases_assemble`
+discharged stay discharged in either shape. Exploration topology
 remains comment-grade annotation and is deliberately distinct from future
 assumption-bearing mathematical case splits. The ledger stays append-only:
 checked work on an abandoned path is never deleted.

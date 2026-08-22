@@ -1609,18 +1609,36 @@ def finalize_session(session, outcome, max_turns=None):
         final_provenance=(None if session.result_selection is not None
                           else provenance),
         marker_ids=marker_ids)
+    # Run-scoped ids, shared by the assumption line and the premise line
+    # below: `presentation_topology` reads the WHOLE shared notebook ledger
+    # (correct for the ledger's own views), so a run that put nothing on the
+    # displayed spine must not inherit that spine as its own report.
+    run_steps = [s for s in steps if s.get('result') is not None]
+    run_ids = [s['id'] for s in run_steps]
+    spine = [sid for sid in topology['spine'] if sid in set(run_ids)]
     if provenance and provenance.get('status') == 'unverified':
         final_assumptions = []
-    elif topology['spine']:
+    elif spine:
+        # this run reached the displayed spine, so the answer rests on the
+        # WHOLE chain - including any earlier cell's steps it continued from,
+        # whose conditions really do still condition this result. Dropping
+        # them would understate what a certified answer assumes.
         final_assumptions = topology['spine_assumptions']
     else:
-        final_assumptions = list(session.ledger.assumptions)
+        # No chain of this run's own: an open outcome, a cancelled cell, or a
+        # run whose every call was refused. Report the conditions THIS RUN
+        # recorded rather than the shared ledger's whole list (live: a cell
+        # that stopped open with one assumption-free step rendered sixteen
+        # conditions from earlier cells above its own "outcome: open"
+        # banner). Same helper the spine uses, so a `cases_assemble` in this
+        # run still discharges the hypotheses it consumed - a raw union
+        # would re-list mutually exclusive case hypotheses as joint ones.
+        from ledger import _chain_assumptions
+        final_assumptions = _chain_assumptions(run_steps)
     # the boundary of what this run checked: inputs no recorded step produced,
     # each already labelled by the ledger as stated or as a retyped part of an
     # earlier checked result. Restricted to steps this run recorded, so a shared notebook
     # ledger does not re-attribute an earlier cell's givens to this one.
-    run_ids = [s['id'] for s in steps if s.get('result') is not None]
-    spine = [sid for sid in topology['spine'] if sid in set(run_ids)]
     # A run that recorded no result-bearing step stated NOTHING: pass the
     # empty id list through rather than falling back to the whole-ledger
     # scan (live: a run whose every tactic call was refused reported an
