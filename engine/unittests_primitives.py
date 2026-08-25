@@ -502,6 +502,58 @@ class TestProductUnitMatching(unittest.TestCase):
         self.assertTrue(r['ok'])
         self.assertEqual(r['result'], '2 \\sin x \\cos x')
 
+    # gen 103 (contrarian round): simplify.md's ordering caveat used to say
+    # `expand` reorders products out of lemma order, so a double angle had to
+    # be matched BEFORE expanding with `rewrite_as` as "the way back". Measured
+    # in both directions and at gen 62's own commit, all three halves of that
+    # were false: expand preserves factor order, matching before expanding does
+    # not fire at all, and no way back is needed. The prose now asserts these
+    # three facts, so they are pinned here -- if the writer ever does pick a
+    # canonical factor order, this fails and the steering is known to be stale
+    # rather than silently wrong for another 41 generations.
+
+    def test_expand_does_not_reorder_a_trig_product(self):
+        for expr in ('2 \\sin x \\cos x', '\\cos x \\sin x',
+                     'x \\cos x \\sin x', '\\sin x \\cos x + 1'):
+            r = Core.expand(expr)
+            self.assertTrue(r['ok'])
+            sin_first_in = expr.find('\\sin') < expr.find('\\cos')
+            sin_first_out = (r['result'].find('\\sin')
+                             < r['result'].find('\\cos'))
+            self.assertEqual(sin_first_out, sin_first_in, expr)
+
+    def test_expand_folds_both_orders_into_the_lemma_order(self):
+        # the one place order does move: combining like terms keeps the
+        # order of the FIRST summand, which is why expanding first is safe
+        r = Core.expand('2 \\sin x \\cos x + 2 \\cos x \\sin x')
+        self.assertTrue(r['ok'])
+        self.assertEqual(r['result'], '4 \\sin x \\cos x')
+        # (the coefficient 4 is then correctly unmatchable by a lemma written
+        # with a literal 2 -- a different refusal, about the coefficient)
+
+    def test_expanding_first_is_what_exposes_the_double_angle(self):
+        # the route simplify.md now names, end to end and all exact/agreeing
+        expanded = Core.expand('(\\sin x + \\cos x)^2 - 1')
+        self.assertTrue(expanded['ok'])
+        folded = Core.rewrite(expanded['result'], 'sin_double', 'backward')
+        self.assertTrue(folded['ok'])
+        squared = Core.rewrite(folded['result'], 'sin_squared')
+        self.assertTrue(squared['ok'])
+        closed = Core.expand(squared['result'])
+        self.assertTrue(closed['ok'])
+        self.assertEqual(closed['result'], '\\sin 2x')
+
+    def test_matching_the_double_angle_before_expanding_does_not_fire(self):
+        # the route the old caveat advised -- it never matched
+        r = Core.rewrite('(\\sin x + \\cos x)^2 - 1', 'sin_double', 'backward')
+        self.assertFalse(r['ok'])
+        self.assertIn('does not match', r['error'])
+
+    def test_the_surviving_caveat_is_that_lemma_order_is_strict(self):
+        r = Core.rewrite('2 \\cos x \\sin x', 'sin_double', 'backward')
+        self.assertFalse(r['ok'])
+        self.assertIn('does not match', r['error'])
+
     def test_backward_square_lemmas_close_over_bare_trig(self):
         # the round trip gen 58 opened and could only half close
         for lemma, expr in (

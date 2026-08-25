@@ -33,9 +33,12 @@ usable `--direction backward` to go the other way. Two limits worth knowing
 before you spend a turn on them. A lemma matches structurally, so a two-term
 pattern like `pythagorean` fires only on a sum that *is* those two terms —
 inside a longer sum, rewrite `sin_squared` forward and let `expand` collapse
-the rest. And `expand` may reorder a product into its own canonical order, so
-match a double angle *before* expanding; afterwards the factor order may no
-longer be the one the lemma is written in, and `rewrite_as` is the way back.
+the rest. The same strictness governs factor order: a lemma reads the order it
+is written in, so `sin_double --direction backward` fires on `2 \sin x \cos x`
+and refuses `2 \cos x \sin x`. `expand` does not reorder products, so expanding
+first is safe and is usually what exposes the pattern — `(\sin x + \cos x)^2 -
+1` reaches `\sin 2x` in four exact steps: `expand`, `sin_double` backward,
+`sin_squared` forward, `expand`.
 
 Prefer several small proposals over one large leap. A single jump from the
 input to the answer is checkable, but it teaches the reader nothing and hides
