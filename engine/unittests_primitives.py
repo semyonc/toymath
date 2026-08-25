@@ -1987,6 +1987,144 @@ class TestLedgerPremises(unittest.TestCase):
         self.assertEqual(ledger.premises(), [])
 
 
+class TestStructuralPremiseDischarge(unittest.TestCase):
+    r"""A retyped part of a CHECKED result is not an assertion.
+
+    A correct run manufactures its own premises: `expand` refuses a C_LIST
+    and `apply` divides every row by the same thing, so isolating one unknown
+    forces the agent to retype each row of the system the previous step just
+    produced. Those rows then reported as "stated premises" — the engine's
+    own bookkeeping presented as the boundary of what it checked.
+
+    The failure direction that matters here is OVER-discharge: relabeling a
+    genuine assertion as derived hides the one thing the premise boundary
+    exists to expose. Every test below that fixes a relation as NOT
+    discharging is guarding that direction, not documenting a limitation.
+    """
+
+    TARGET = '2A x^2 + 2B x + 2C = 4x^2 + 10'
+
+    def _isolation(self, rows):
+        """The shipped route's live shape: match, then isolate per unknown."""
+        ledger = Ledger()
+        ledger.record(Equations.match_coefficients(self.TARGET, 'x'))
+        for row in rows:
+            applied = ledger.record(Core.apply_both_sides(row, '/', '2'))
+            ledger.record(Core.expand(applied['result']))
+        return ledger
+
+    def test_the_system_rows_a_checked_step_produced_are_not_premises(self):
+        ledger = self._isolation(['2A = 4', '2B = 0', '2C = 10'])
+        self.assertEqual(ledger.steps[0]['result'], '2A = 4, 2B = 0, 2C = 10')
+        self.assertEqual(ledger.steps[0]['check']['status'], 'agree')
+        premises = ledger.premises()
+        # the problem statement is the only thing this run actually stated
+        stated, parts = ledger_module.split_premises(premises)
+        self.assertEqual([p['input'] for p in stated], [self.TARGET])
+        self.assertEqual([(p['input'], p['derived_from']) for p in parts],
+                         [('2A = 4', 's1'), ('2B = 0', 's1'),
+                          ('2C = 10', 's1')])
+
+    def test_a_fabricated_row_stays_a_premise(self):
+        # THE DISCRIMINATOR. A correct row and a fabricated one record
+        # IDENTICALLY today - same premise count, every step 'agree', one
+        # answer wrong - yet one IS a conjunct of a recorded result and the
+        # other is not, which is decidable with no oracle at all.
+        ledger = self._isolation(['2A = 5', '2B = 0', '2C = 10'])
+        stated, parts = ledger_module.split_premises(ledger.premises())
+        self.assertEqual([p['input'] for p in stated],
+                         [self.TARGET, '2A = 5'])
+        self.assertEqual([p['input'] for p in parts], ['2B = 0', '2C = 10'])
+
+    def test_the_two_shapes_are_reported_differently(self):
+        # the point of the round: the reported boundary must stop counting
+        # the engine's own artifacts, while still showing them
+        honest = self._isolation(['2A = 4', '2B = 0', '2C = 10'])
+        markdown = honest.render_markdown()
+        self.assertIn('Rests on 1 stated premise,', markdown)
+        self.assertNotIn('Rests on 4 stated premises', markdown)
+        # visible, relabeled - never silently dropped
+        self.assertIn('Retyped from checked results', markdown)
+        self.assertIn('part of `s1`', markdown)
+        self.assertIn('retyped from checked results: ', honest.render())
+        fabricated = self._isolation(['2A = 5', '2B = 0', '2C = 10'])
+        self.assertIn('Rests on 2 stated premises',
+                      fabricated.render_markdown())
+
+    def test_an_unchecked_step_discharges_nothing(self):
+        # a sub-object of a step whose own check never agreed is not
+        # evidence of anything
+        ledger = Ledger()
+        ledger.record({'ok': True, 'op': 'expand', 'input': 'stated',
+                       'result': '2A = 4, 2B = 0',
+                       'check': {'status': 'unknown'}})
+        ledger.record(Core.apply_both_sides('2A = 4', '/', '2'))
+        _, parts = ledger_module.split_premises(ledger.premises())
+        self.assertEqual(parts, [])
+
+    @staticmethod
+    def _recorded(ledger, result, status='agree', input_latex='stated',
+                  **extra):
+        """Record a step directly.
+
+        `cases_assemble` and `system_assemble` both refuse to record without
+        their session-side provenance, so the shapes below are pinned by
+        calling the real tactic for its spelling and recording that.
+        """
+        step = {'ok': True, 'op': 'expand', 'input': input_latex,
+                'result': result, 'check': {'status': status}}
+        step.update(extra)
+        return ledger.record(step)
+
+    def test_a_conjunct_of_a_checked_conjunction_is_not_a_premise(self):
+        # cases_assemble's bounded answer is a real \land result
+        assembled = Equations.cases_assemble(
+            r'x^2 \lt 1', r'-1 \lt x \lt 1', [r'x \lt 1'], [r'x \gt -1'])
+        self.assertEqual(assembled['result'], r'-1 \lt x \land x \lt 1')
+        ledger = Ledger()
+        self._recorded(ledger, assembled['result'])
+        ledger.record(Core.apply_both_sides(r'-1 \lt x', '+', '1'))
+        _, parts = ledger_module.split_premises(ledger.premises())
+        self.assertEqual([(p['input'], p['derived_from']) for p in parts],
+                         [(r'-1 \lt x', 's1')])
+
+    def test_only_conjunctive_containers_discharge(self):
+        # OVER-DISCHARGE GUARD for the relations left deliberately unbuilt.
+        # A checked sum does not make one term a fact; a set or a tuple is
+        # one object, and pulling a component out would let any premise
+        # spelled like it discharge against any pair in the ledger. A comma
+        # list of non-relations is an enumeration, not a system.
+        for result, member in ((r'x^{2}+3x+1', '3x'),
+                               (r'\{(-1,2),(1,-2)\}', '(-1,2)'),
+                               ('(1,-2)', '1'),
+                               ('1, 2, 3', '2'),
+                               (r'x = 1 \lor x = -1', 'x = 1')):
+            ledger = Ledger()
+            self._recorded(ledger, result)
+            self._recorded(ledger, 'consumed', input_latex=member)
+            _, parts = ledger_module.split_premises(ledger.premises())
+            self.assertEqual(parts, [], f'{member} discharged against '
+                                        f'{result}')
+
+    def test_provenance_ids_never_discharge_a_stated_target(self):
+        # `_validate_conclusion` accepts `previous['id'] in _source_ids(...)`
+        # for a DIFFERENT question (are these steps a connected chain).
+        # Answering the premise question the same way would relabel exactly
+        # the wrong input: system_assemble's `input` is the STATED target
+        # while its sources are the value steps, so a hand-typed identity -
+        # the boundary failure this seam exists to expose - would read as
+        # derived.
+        assemble = Equations.system_assemble(
+            ANSATZ, [r'A = \frac{1}{2}', r'B = -\frac{1}{2}'])
+        self.assertEqual(assemble['input'], ANSATZ)
+        ledger = Ledger()
+        first = self._recorded(ledger, r'A = \frac{1}{2}')
+        self._recorded(ledger, assemble['result'], input_latex=ANSATZ,
+                       sources={'assignments': [first['id']]})
+        stated, _ = ledger_module.split_premises(ledger.premises())
+        self.assertIn(ANSATZ, [p['input'] for p in stated])
+
+
 class TestParsingEdges(unittest.TestCase):
     def test_cdot_chain(self):
         r = Core.expand('2 \\cdot x \\cdot (x+1)')
@@ -2093,6 +2231,152 @@ class TestParsingEdges(unittest.TestCase):
                                           '\\frac{13}{15}')['verdict'], 'yes')
         self.assertEqual(Core.equal_exprs('\\frac13 15',
                                           '\\frac{13}{15}')['verdict'], 'yes')
+
+
+#: cell 7 of the user's int1.ipynb, in the four spellings the live runs used.
+LEIBNIZ_BODY = '\\int_{0}^{x^{2}}\\sqrt{1+t^{2}}\\,dt'
+LEIBNIZ_GOAL = '\\frac  {d} {dx}\\int_{0}^{x^{2}}\\sqrt{{1}+t^{2}}dt'
+LEIBNIZ_BRACKETED = ('\\frac{d}{dx}\\left(\\int_{0}^{x^{2}}'
+                     '\\sqrt{1+t^{2}}\\,dt\\right)')
+LEIBNIZ_VERBATIM = '\\frac{d}{dx}\\int_{0}^{x^{2}}\\sqrt{1+t^{2}}\\,dt'
+#: cell 8 of the same notebook
+LEIBNIZ_BODY8 = '\\int_{\\sin x}^{\\cos x}\\cos\\left(\\pi t^{2}\\right)\\,dt'
+LEIBNIZ_GOAL8 = ('\\frac  {d} {dx}\\int_{\\sin x}^{\\cos x}'
+                 '\\cos\\left ( \\pi t^{2} \\right )dt')
+
+
+class TestLeibnizGoalClosure(unittest.TestCase):
+    """A `differentiate` step answers a `d/dx`-spelled ask.
+
+    `diff` is the ONE binder-valued tactic whose EXPR argument is the
+    operand rather than the binder expression, so a model following its
+    rendered signature calls it on the integral itself — and every one of
+    those calls was refused at designation until the closure vocabulary
+    learned the goal's own reading convention.  Positives are the live
+    shapes; the negatives are what keeps the entry from being a false
+    designation (a checked value presented as the value of a derivative it
+    is not).
+    """
+
+    def _steps(self, *records):
+        book = ledger_module.Ledger()
+        out = []
+        for record in records:
+            self.assertTrue(record['ok'], record.get('error'))
+            out.append(book.record(record))
+        return book.steps, out[-1]['id']
+
+    def _closes(self, goal, *records):
+        from expr_commands import _chains_to_goal
+        steps, final = self._steps(*records)
+        return _chains_to_goal(steps, final, goal)
+
+    # ------------------------------------------------------------------
+    # positives — every one of these is a correct invocation refused today
+    def test_body_spelling_closes_the_leibniz_goal(self):
+        # the live cell-7 call: diff's own signature takes the operand
+        self.assertTrue(self._closes(
+            LEIBNIZ_GOAL, Differentiation.differentiate(LEIBNIZ_BODY, 'x')))
+
+    def test_body_then_expand_still_closes(self):
+        # the run continued past its refusal by expanding the value; the
+        # entry fires at the differentiate NODE, not only at the endpoint
+        first = Differentiation.differentiate(LEIBNIZ_BODY, 'x')
+        self.assertTrue(self._closes(
+            LEIBNIZ_GOAL, first, Core.expand(first['result'])))
+
+    def test_bracketed_operator_spelling_closes(self):
+        # the near-miss that predicts run variance: `\left(...\right)` is
+        # NOT same_expression to the goal, and needs no bracket-peeling
+        # anywhere — derivative_operator_parts peels its own operand
+        self.assertFalse(P.same_expression(LEIBNIZ_BRACKETED, LEIBNIZ_GOAL))
+        self.assertTrue(self._closes(
+            LEIBNIZ_GOAL,
+            Differentiation.differentiate(LEIBNIZ_BRACKETED, 'x')))
+
+    def test_verbatim_spelling_is_unchanged(self):
+        # the control: this one closed through same_expression before the
+        # entry existed and must keep closing through it
+        self.assertTrue(self._closes(
+            LEIBNIZ_GOAL,
+            Differentiation.differentiate(LEIBNIZ_VERBATIM, 'x')))
+
+    def test_cell_eight_body_then_expand_closes(self):
+        first = Differentiation.differentiate(LEIBNIZ_BODY8, 'x')
+        self.assertTrue(self._closes(
+            LEIBNIZ_GOAL8, first, Core.expand(first['result'])))
+
+    def test_plain_leibniz_goal_closes(self):
+        # nothing about the entry is integral-specific
+        self.assertTrue(self._closes(
+            '\\frac{d}{dx} x^{3}',
+            Differentiation.differentiate('x^{3}', 'x')))
+
+    def test_differential_in_numerator_goal_closes(self):
+        # the reader's other form, so the two spellings of one ask agree
+        self.assertTrue(self._closes(
+            '\\frac{d x^{3}}{dx}',
+            Differentiation.differentiate('x^{3}', 'x')))
+
+    # ------------------------------------------------------------------
+    # negatives — each one is a false designation the entry must refuse
+    def test_a_different_integrand_does_not_close(self):
+        self.assertFalse(self._closes(
+            LEIBNIZ_GOAL, Differentiation.differentiate(
+                '\\int_{0}^{x^{2}}\\sqrt{1+t^{3}}\\,dt', 'x')))
+
+    def test_a_different_upper_bound_does_not_close(self):
+        self.assertFalse(self._closes(
+            LEIBNIZ_GOAL, Differentiation.differentiate(
+                '\\int_{0}^{x^{3}}\\sqrt{1+t^{2}}\\,dt', 'x')))
+
+    def test_a_different_operand_does_not_close(self):
+        self.assertFalse(self._closes(
+            '\\frac{d}{dx} x^{3}',
+            Differentiation.differentiate('x^{2}', 'x')))
+
+    def test_the_wrong_variable_does_not_close(self):
+        # the binder's own datum: d/dy x^3 is not d/dx x^3
+        self.assertFalse(self._closes(
+            '\\frac{d}{dx} x^{3}',
+            Differentiation.differentiate('x^{3}', 'y')))
+
+    def test_the_bare_integrand_does_not_close(self):
+        # `establishes` still governs: no checked step consumed the bounds,
+        # so a chain rooted at the integrand can reach any number its
+        # algebra allows
+        self.assertFalse(self._closes(
+            LEIBNIZ_GOAL,
+            Differentiation.differentiate('\\sqrt{1+x^{2}}', 'x')))
+
+    def test_one_derivative_does_not_close_a_second_derivative_goal(self):
+        # the step's operand reads as `\frac{d}{dx} x^3`; the goal wraps
+        # THAT, so the step's value (3x^2) is not the goal's (6x)
+        self.assertFalse(self._closes(
+            '\\frac{d}{dx}\\frac{d}{dx} x^{3}',
+            Differentiation.differentiate('\\frac{d}{dx} x^{3}', 'x')))
+
+    def test_a_chain_rooted_off_the_operand_does_not_close(self):
+        # a differentiate step is downstream, but what it differentiated is
+        # a respelling no checked step tied back to the goal's operand
+        rooted = Core.expand(LEIBNIZ_BODY)
+        self.assertTrue(rooted['ok'], rooted.get('error'))
+        self.assertFalse(self._closes(
+            LEIBNIZ_GOAL, rooted,
+            Differentiation.differentiate(rooted['result'], 'x')))
+
+    def test_a_non_differentiate_step_never_closes_a_leibniz_goal(self):
+        # the op is load-bearing: the same value from a step that merely
+        # MENTIONS the operand is not the derivative being taken
+        self.assertFalse(self._closes(
+            LEIBNIZ_GOAL, Core.expand(LEIBNIZ_BODY)))
+
+    def test_a_plain_goal_is_unaffected_by_the_entry(self):
+        # nothing changes where the goal carries no operator to read
+        from expr_commands import _chains_to_goal
+        steps, final = self._steps(
+            Differentiation.differentiate('x^{3}', 'x'))
+        self.assertFalse(_chains_to_goal(steps, final, '\\sin x'))
 
 
 class TestIntegration(unittest.TestCase):
@@ -2227,6 +2511,93 @@ class TestIntegration(unittest.TestCase):
 
     def test_by_parts_requires_u_with_var(self):
         r = Integration.integrate_by_parts('a \\sin x', 'x', 'a', '\\sin x')
+        self.assertFalse(r['ok'])
+
+    # ---- closing an indefinite by-parts chain (the fold) ----
+
+    #: the canonical nested case: two by-parts splits (x^2 -> 2x -> done)
+    #: and therefore two folds, innermost first.
+    def _closed_x2_exp(self):
+        inner = self.ok(Integration.integrate_by_parts_close(
+            '\\int e^{x} 2x \\, d x', 'x', '2x', 'e^x', '2 e^{x} + C'))
+        outer = self.ok(Integration.integrate_by_parts_close(
+            '\\int x^2 e^x dx', 'x', 'x^2', 'e^x', inner['result']))
+        return inner, outer
+
+    def test_by_parts_close_folds_a_nested_chain(self):
+        inner, outer = self._closed_x2_exp()
+        self.assertEqual(inner['result'], '2x e^{x} - 2e^x + C')
+        # the fold is checked as an antiderivative in its own right, by the
+        # leg that shares no algebra with the symbolic construction
+        self.assertEqual(outer['check']['status'], 'agree')
+        self.assertIn('central-difference', outer['check']['method'])
+        self.assertEqual(
+            Core.equal_exprs(outer['result'],
+                             'x^2 e^x - 2x e^x + 2 e^x + C')['verdict'],
+            'yes')
+        # no unevaluated integral survives the fold
+        self.assertNotIn('\\int', outer['result'])
+
+    def test_by_parts_close_carries_exactly_one_constant(self):
+        # CONVENTION: the sub-chain's constant of integration is ABSORBED
+        # into the single fresh constant of the fold, so a two-deep chain
+        # ends with one `+ C` rather than one per closed sub-integral.
+        inner, outer = self._closed_x2_exp()
+        for rec in (inner, outer):
+            self.assertEqual(rec['absorbed_constant'], 'C')
+            self.assertEqual(rec['constant'], 'C')
+            self.assertEqual(rec['result'].count('C'), 1)
+
+    def test_by_parts_close_adds_a_constant_when_the_value_had_none(self):
+        r = self.ok(Integration.integrate_by_parts_close(
+            '\\int e^{x} 2x \\, d x', 'x', '2x', 'e^x', '2 e^{x}'))
+        self.assertIsNone(r['absorbed_constant'])
+        self.assertEqual(r['result'], '2x e^{x} - 2 e^{x} + C')
+
+    def test_by_parts_close_never_absorbs_a_genuine_parameter(self):
+        # `a` is free in the integrand, so a trailing `+ a` is part of the
+        # value, not a constant of integration - it stays, and the fold
+        # adds its own fresh constant beside it. (`a` really is constant in
+        # x, so the value is a legitimate antiderivative either way; what
+        # is being pinned is that the absorber never eats a parameter.)
+        r = self.ok(Integration.integrate_by_parts_close(
+            '\\int a x e^{x} \\, d x', 'x', 'ax', 'e^x', 'a e^{x} + a'))
+        self.assertIsNone(r['absorbed_constant'])
+        self.assertIn('a e^{x} + a', r['result'])
+        self.assertEqual(r['constant'], 'C')
+
+    def test_by_parts_close_refuses_a_planted_wrong_fold(self):
+        # THE POINT OF THE CHECK. A wrong sign and a wrong sub-integral
+        # value must both be refused; neither may reach the ledger.
+        for bad in ('-2 e^{x} + C',       # wrong sign
+                    '3 e^{x} + C',        # wrong coefficient
+                    'e^{x} + C',          # the sub-integral of e^x, not 2e^x
+                    '2 e^{2x} + C'):      # a different function entirely
+            r = Integration.integrate_by_parts_close(
+                '\\int e^{x} 2x \\, d x', 'x', '2x', 'e^x', bad)
+            self.assertFalse(r['ok'], bad)
+            self.assertIn('not an antiderivative', r['error'], bad)
+
+    def test_the_oracle_leg_alone_refuses_a_planted_wrong_fold(self):
+        # The symbolic gate above and the numeric leg are INDEPENDENT: the
+        # oracle refuses the same planted folds on its own, sharing no
+        # algebra with the construction that built them.
+        for bad in ('2x e^{x} + 2 e^{x} + C', '2x e^{x} - 3 e^{x} + C'):
+            check = Differentiation._derivative_check(bad, 'e^{x} 2x', 'x')
+            self.assertEqual(check['status'], 'disagree', bad)
+
+    def test_by_parts_close_refuses_an_unevaluated_value(self):
+        r = Integration.integrate_by_parts_close(
+            '\\int x^2 e^x dx', 'x', 'x^2', 'e^x',
+            '2x e^x - \\int 2 e^x dx')
+        self.assertFalse(r['ok'])
+        self.assertIn('unevaluated integral', r['error'])
+
+    def test_by_parts_close_inherits_the_split_refusals(self):
+        # the fold re-derives the split mechanically, so a split that
+        # integrate_by_parts would refuse cannot be folded either
+        r = Integration.integrate_by_parts_close(
+            'x \\sin x', 'x', 'x', '\\cos x', '1')
         self.assertFalse(r['ok'])
 
     def test_fresh_constant_avoids_collision(self):
@@ -2670,13 +3041,32 @@ class TestCombinatorialNotation(unittest.TestCase):
             Core.equal_exprs('\\binom{6}{2}', '15')['verdict'], 'yes')
 
     def test_oracle_keeps_discrete_domain(self):
-        for latex in ('(-1)!', '(\\frac{1}{2})!', '\\binom{2}{3}'):
+        for latex in ('(-1)!', '(\\frac{1}{2})!', '\\binom{-1}{2}',
+                      '\\binom{\\frac{1}{2}}{2}', '\\binom{2}{\\frac{1}{2}}'):
             with self.subTest(latex=latex):
                 sym, notation = self.parse(latex)
                 with self.assertRaises(ValueError):
                     P.numeric_eval(sym, notation, {})
         sym, notation = self.parse('171!')
         with self.assertRaises(OverflowError):
+            P.numeric_eval(sym, notation, {})
+
+    def test_an_out_of_range_lower_index_counts_zero(self):
+        # The standard convention, and `math.comb`'s.  Refusing it made a
+        # `domain-differs` verdict — which reads to the agent as `no` — out
+        # of the engine's own deviation from the mathematics it checks.
+        for latex in ('\\binom{2}{3}', '\\binom{2}{-1}', '\\binom{0}{1}'):
+            with self.subTest(latex=latex):
+                sym, notation = self.parse(latex)
+                self.assertEqual(P.numeric_eval(sym, notation, {}), 0.0)
+
+    def test_a_negative_upper_index_is_a_notation_decision_not_a_value(self):
+        # `\binom{-1}{2}` is 1 under the generalized falling-factorial
+        # convention and undefined under the combinatorial one.  Where the
+        # two standard readings disagree the oracle refuses rather than
+        # picking one — the line is drawn at what is unambiguous.
+        sym, notation = self.parse('\\binom{-1}{2}')
+        with self.assertRaises(ValueError):
             P.numeric_eval(sym, notation, {})
 
 
@@ -4321,6 +4711,45 @@ class TestLedgerBranchMarker(unittest.TestCase):
         resumed = ledger.record(Core.factor_quadratic(
             source['result'], 'x'))
         self.assertEqual(resumed['exploration']['marker'], marker['id'])
+
+    def test_pending_markers_are_scoped_to_their_run(self):
+        # A marker constrains only the run that recorded it: a later run on
+        # the same (notebook) ledger records freely, places its own markers,
+        # and still gets within-run enforcement; the abandoned marker stays
+        # unresolved in presentation, and replay accepts the whole file.
+        ledger = Ledger()
+        source = ledger.record(Core.expand('(x+1)^2'), run=1)
+        ledger.record_branch(source['id'], 'abandoned at run end', run=1)
+        # a new run neither resumes nor is refused by the stale marker
+        other = ledger.record(Core.expand('(y+1)^2'), run=2)
+        self.assertNotIn('exploration', other)
+        # the new run's own marker enforcement is intact
+        marker = ledger.record_branch(other['id'], 'try factoring', run=2)
+        with self.assertRaisesRegex(ValueError, 'input does not resume'):
+            ledger.record(Core.expand('(z+1)^2'), run=2)
+        with self.assertRaisesRegex(ValueError, 'still needs'):
+            ledger.record_branch(other['id'], 'stack another', run=2)
+        resumed = ledger.record(Core.factor_quadratic(
+            other['result'], 'y'), run=2)
+        self.assertEqual(resumed['exploration']['marker'], marker['id'])
+        # presentation: the stale marker is unresolved, not paired cross-run
+        edges = {e['marker']: e['to'] for e in ledger.branch_edges()}
+        self.assertIsNone(edges['s2'])
+        self.assertEqual(edges[marker['id']], resumed['id'])
+        # admission mirrors replay across the run boundary
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_run_tags_persist_and_scope_survives_reload(self):
+        path = os.path.join(tempfile.mkdtemp(), 'runs.json')
+        ledger = Ledger(path)
+        source = ledger.record(Core.expand('(x+1)^2'), run=1)
+        ledger.record_branch(source['id'], 'abandoned at run end', run=1)
+        ledger.record(Core.expand('(y+1)^2'), run=2)
+        ledger.save()
+        loaded = Ledger(path)
+        self.assertEqual([s.get('run') for s in loaded.steps], [1, 1, 2])
+        self.assertEqual(loaded.next_run(), 3)
+        self.assertEqual(loaded.replay()['status'], 'verified')
 
     def test_replay_rejects_tampered_edge_and_selection(self):
         ledger = Ledger()
@@ -7265,6 +7694,276 @@ class TestDelimiterRedundantBracketsAreDropped(unittest.TestCase):
             self.assertAlmostEqual(P.numeric_eval(sym, notation, env),
                                    P.numeric_eval(sym2, notation2, env),
                                    places=12, msg=latex)
+
+
+class TestElectedIntegerDomain(unittest.TestCase):
+    """The oracle samples the domain the graph's own nodes prove, and a
+    definedness verdict needs evidence like any other."""
+
+    def elected(self, latex):
+        sym, notation = P.parse_latex(latex)
+        return P.integral_symbols(sym, notation)
+
+    def test_a_bare_slot_elects_its_symbol(self):
+        self.assertEqual(self.elected('\\binom{n}{k}'), {'n', 'k'})
+        self.assertEqual(self.elected('n!'), {'n'})
+        self.assertEqual(self.elected('\\binom{n}{2}+x'), {'n'})
+
+    def test_a_compound_slot_elects_nothing(self):
+        # 2n integral does NOT make n integral, and electing it would
+        # sample LESS than the common domain — the one direction that
+        # could certify an identity that does not hold on all of it.
+        self.assertEqual(self.elected('\\binom{2n}{2}'), set())
+        self.assertEqual(self.elected('(2n)!'), set())
+
+    def test_a_bound_name_is_never_elected(self):
+        # a free occurrence must not inherit a binder's integrality
+        self.assertEqual(self.elected('\\sum_{k=1}^{3}\\binom{3}{k}'), set())
+
+    def test_true_discrete_identities_are_certified(self):
+        for a, b in (('\\binom{n}{1}', 'n'),
+                     ('\\binom{n}{0}', '1'),
+                     ('(n+1)!', '(n+1)n!'),
+                     ('\\frac{n!}{(n-1)!}', 'n'),
+                     ('\\binom{n}{k}', '\\binom{n}{n-k}')):
+            check = P.numeric_spot_check(a, b)
+            self.assertEqual(check['status'], 'agree', f'{a} = {b}')
+            self.assertEqual(check['sampled_domain'], 'integer')
+
+    def test_false_discrete_identities_are_refuted_at_a_real_point(self):
+        for a, b in (('\\binom{n}{1}', 'n+1'),
+                     ('(n+1)!', 'n!'),
+                     ('\\frac{n!}{(n-1)!}', 'n-1')):
+            check = P.numeric_spot_check(a, b)
+            self.assertEqual(check['status'], 'disagree', f'{a} = {b}')
+            # the counterexample must be a point where BOTH sides are
+            # defined, which is exactly what the old verdict was not
+            s1, n1 = P.parse_latex(a)
+            s2, n2 = P.parse_latex(b)
+            point = check['point']
+            self.assertNotAlmostEqual(P.numeric_eval(s1, n1, point),
+                                      P.numeric_eval(s2, n2, point))
+
+    def test_a_definedness_witness_with_no_common_sample_is_not_a_verdict(self):
+        # `\binom{2n}{2}` elects nothing, so nothing is comparable —
+        # honest ignorance, not a claim that the two sides differ.
+        check = P.numeric_spot_check('\\binom{2n}{2}', 'n(2n-1)')
+        self.assertEqual(check['status'], 'skipped')
+        self.assertEqual(check['common_samples'], 0)
+        self.assertIn('never compared', check['reason'])
+
+    def test_a_definedness_witness_with_evidence_still_reports(self):
+        # A REAL domain difference, not one the engine invented: the
+        # factorial formula is undefined once k exceeds n, while the
+        # binomial there is 0.  Common samples agree and the witness is
+        # kept, which is the mechanism gen 72's rule preserves.
+        check = P.numeric_spot_check('\\binom{n}{k}',
+                                     '\\frac{n!}{k!(n-k)!}')
+        self.assertEqual(check['status'], 'domain-differs')
+        self.assertTrue(check['common_samples'])
+        self.assertEqual(check['defined'], 'lhs')
+
+    def test_the_integer_domain_is_never_a_silent_claim(self):
+        answer = Core.equal_exprs('\\binom{n}{1}', 'n')
+        self.assertEqual(answer['verdict'], 'yes')
+        self.assertIn('integer domain only', answer['method'])
+        step = Core.rewrite_as('\\binom{n}{1}+3', 'n+3')
+        self.assertEqual(step['check']['status'], 'agree')
+        self.assertIn('integer domain only', step['check']['method'])
+
+    def test_the_advised_assuming_escape_now_answers(self):
+        # the note tells the agent to restrict the question; before the
+        # election no admissible assumption could reach the integers, so
+        # following the advice returned the same refusal.
+        answer = Core.equal_exprs('\\binom{n}{2}', '\\frac{n(n-1)}{2}',
+                            assuming='n > 1')
+        self.assertEqual(answer['verdict'], 'yes')
+
+    def test_continuous_verdicts_are_untouched(self):
+        # the sampler changed, so every non-discrete verdict is a
+        # regression surface: these are the shapes the guard legs rest on
+        for a, b, status in (('x+1', '1+x', 'agree'),
+                             ('(x+y)^{16}', 'x^{16}+y^{16}', 'disagree'),
+                             ('\\frac{x^2-1}{x-1}', 'x+1', 'agree'),
+                             ('\\sqrt{x}', 'x', 'disagree')):
+            check = P.numeric_spot_check(a, b)
+            self.assertEqual(check['status'], status, f'{a} vs {b}')
+            self.assertNotIn('sampled_domain', check)
+
+
+class TestBinomialConvention(unittest.TestCase):
+    """`\\binom{n}{k}` counts 0 ways to choose more than everything, so the
+    identities built on that convention answer instead of accusing."""
+
+    def test_the_named_identities_are_certified(self):
+        # Every one of these answered `no` while the engine refused the
+        # k > n region, under a note saying the two sides agree wherever
+        # both are defined.  Pascal's rule is the headline: the single
+        # most basic binomial identity there is.
+        for a, b in (('\\binom{n}{k}+\\binom{n}{k+1}', '\\binom{n+1}{k+1}'),
+                     ('\\binom{n}{2}', '\\frac{n(n-1)}{2}'),
+                     ('\\binom{n}{3}', '\\frac{n(n-1)(n-2)}{6}'),
+                     ('\\binom{n+1}{2}', '\\binom{n}{2}+n')):
+            with self.subTest(identity=f'{a} = {b}'):
+                answer = Core.equal_exprs(a, b)
+                self.assertEqual(answer['verdict'], 'yes')
+                self.assertIn('integer domain only', answer['method'])
+
+    def test_a_step_over_the_new_region_is_admissible(self):
+        step = Core.rewrite_as('\\binom{n}{k}+\\binom{n}{k+1}',
+                               '\\binom{n+1}{k+1}')
+        self.assertTrue(step['ok'])
+        self.assertEqual(step['check']['status'], 'agree')
+
+    def test_the_negative_upper_index_boundary_still_steers(self):
+        # Absorption reaches n - 1, so n = 0 lands on the refused half and
+        # the honest verdict stays `no` with the assuming escape open.
+        a, b = 'k\\binom{n}{k}', 'n\\binom{n-1}{k-1}'
+        self.assertEqual(Core.equal_exprs(a, b)['verdict'], 'no')
+        self.assertEqual(
+            Core.equal_exprs(a, b, assuming='n > 0')['verdict'], 'yes')
+
+    def test_planted_discrete_errors_are_never_laundered(self):
+        # Half the sample budget is now the trivial 0 = 0 (measured: 114
+        # of 200 draws for a two-symbol binomial), so the dilution has to
+        # be shown not to buy greenness.  The last pair is built for that
+        # exact trap: it is true ONLY where both sides are out of range.
+        for a, b in (('\\binom{n}{k}+\\binom{n}{k+1}', '\\binom{n+1}{k+2}'),
+                     ('\\binom{n}{k}+\\binom{n}{k+1}', '\\binom{n+1}{k}'),
+                     ('\\binom{n}{k}+\\binom{n}{k+1}', '2\\binom{n+1}{k+1}'),
+                     ('\\binom{n}{2}', '\\frac{n(n-1)}{2}+1'),
+                     ('\\binom{n}{2}', '\\frac{n(n+1)}{2}'),
+                     ('\\binom{n}{3}', '\\frac{n(n-1)(n-2)}{2}'),
+                     ('\\binom{n}{k}', '\\binom{n+1}{n-k}'),
+                     ('\\binom{n}{0}', '0'),
+                     ('\\binom{n}{n}', 'n'),
+                     ('k\\binom{n}{k}', 'n\\binom{n-1}{k}'),
+                     ('\\binom{n}{k}', '\\binom{n}{k+n+1}')):
+            with self.subTest(planted=f'{a} = {b}'):
+                self.assertEqual(Core.equal_exprs(a, b)['verdict'], 'no')
+
+
+class TestDiscreteBinderDefinedness(unittest.TestCase):
+    """A finite operator whose body has no value at an index inside its own
+    range has no value either, so nothing may be checked against it.
+
+    Both routes were live false greens: the closed-form leg silently dropped
+    the draws it could not evaluate and certified on whatever survived —
+    down to the EMPTY range alone, whose value is the same for every body —
+    and `sum_rewrite` cancelled the singularity away first, handing the
+    closed-form leg a different, perfectly checkable object.
+    """
+
+    UNDEFINED = '\\sum_{k=1}^{n} \\frac{k^2-1}{k-1}'
+
+    def test_the_empty_range_alone_certifies_nothing(self):
+        # every non-empty range contains the k = 1 term, which is 0/0, so
+        # the only evaluable draw was the empty sum -- and every closed form
+        # vanishing at that bound used to certify against it.
+        for form in ('\\frac{n(n+3)}{2}', 'n^2', '\\frac{n(n+7)}{2}',
+                     '\\frac{n(n+3)}{2}+n'):
+            with self.subTest(closed_form=form):
+                rec = FiniteOperators.sum_closed_form(self.UNDEFINED, form)
+                self.assertFalse(rec.get('ok'))
+        # the product side shares the leg: an empty product is 1, so any
+        # form equal to 1 at the bound below the range would certify
+        rec = FiniteOperators.prod_closed_form(
+            '\\prod_{k=1}^{n} \\frac{k^2-1}{k-1}', 'n^0')
+        self.assertFalse(rec.get('ok'))
+
+    def test_an_interior_undefined_index_refuses_too(self):
+        # the pole sits at k = 3, so the n = 1 and n = 2 ranges evaluate and
+        # agree; certifying from them would claim a closed form for every
+        # n >= 0, including the ones where the sum does not exist.
+        rec = FiniteOperators.sum_closed_form(
+            '\\sum_{k=1}^{n} \\frac{(k-3)(k+1)}{k-3}', '\\frac{n(n+3)}{2}')
+        self.assertFalse(rec.get('ok'))
+        self.assertIn('k = 3', rec['error'])
+
+    def test_a_rewrite_may_not_add_a_term_the_sum_does_not_have(self):
+        # equal? decides the two summands as functions, where the removable
+        # singularity is measure zero.  Under the binder it is a TERM.
+        rec = FiniteOperators.sum_rewrite(self.UNDEFINED, 'k+1')
+        self.assertFalse(rec.get('ok'))
+        self.assertIn('k = 1', rec['error'])
+        # and it may not be laundered by moving the pole off the lower bound
+        rec = FiniteOperators.sum_rewrite(
+            '\\sum_{k=1}^{n} \\frac{(k-3)(k+1)}{k-3}', 'k+1')
+        self.assertFalse(rec.get('ok'))
+
+    def test_legitimate_finite_operator_work_is_untouched(self):
+        # the guard must cost nothing where the body is defined throughout
+        for rec in (
+            FiniteOperators.sum_rewrite(
+                '\\sum_{k=2}^{n} \\frac{k^2-1}{k-1}', 'k+1'),
+            FiniteOperators.sum_rewrite(
+                '\\sum_{k=1}^{n} \\frac{1}{k(k+1)}',
+                '\\frac{1}{k}-\\frac{1}{k+1}'),
+            FiniteOperators.sum_closed_form(
+                '\\sum_{k=1}^{n} \\frac{1}{k(k+1)}', '\\frac{n}{n+1}'),
+            FiniteOperators.sum_closed_form(
+                '\\sum_{k=1}^{n} k', '\\frac{n(n+1)}{2}'),
+            FiniteOperators.prod_closed_form('\\prod_{k=1}^{n} k', 'n!'),
+        ):
+            with self.subTest(op=rec.get('op'), input=rec.get('input')):
+                self.assertTrue(rec.get('ok'), rec.get('error'))
+                self.assertEqual(rec['check']['status'], 'agree')
+
+    def test_both_bodies_undefined_is_not_an_added_term(self):
+        # refusing is a positive claim: when the proposal is undefined at
+        # the same index there is nothing to claim, so the swap goes through
+        rec = FiniteOperators.sum_rewrite(
+            self.UNDEFINED, '\\frac{(k+1)(k-1)}{k-1}')
+        self.assertTrue(rec.get('ok'), rec.get('error'))
+
+    def test_an_agreement_names_how_much_of_it_was_informative(self):
+        rec = FiniteOperators.sum_closed_form(
+            '\\sum_{k=1}^{n} k', '\\frac{n(n+1)}{2}')
+        check = rec['check']
+        # the empty range agrees as well, and is counted apart from the
+        # draws that actually say something about the body
+        self.assertEqual(check['samples'], 7)
+        self.assertEqual(check['informative_samples'], 6)
+
+
+class TestCancellationAssumptionCoverage(unittest.TestCase):
+    """The cancelled factor is recorded by the tactics that re-spell the
+    same function, and deliberately by no others."""
+
+    CANCELS = '\\frac{x^2-1}{x-1}'
+
+    def test_collect_records_what_expand_records(self):
+        # collect reaches the same cancelling canonical core as expand and
+        # dropped the factor silently for as long as expand did before
+        # gen 60 -- same class, same helper.
+        for rec in (Core.expand(self.CANCELS),
+                    Core.collect(self.CANCELS, 'x'),
+                    Core.rewrite_as(self.CANCELS, 'x+1')):
+            with self.subTest(op=rec['op']):
+                self.assertEqual(rec['result'], 'x+1')
+                self.assertEqual([a.get('nonzero') for a in rec['assumptions']],
+                                 ['x-1'])
+
+    def test_a_derivative_does_not_record_its_own_domain(self):
+        # NEGATIVE PIN.  `_domain_narrowing` is symmetric, so it reads the
+        # denominator a derivative naturally has as a dropped factor; 61
+        # results in this suite would gain a spurious assumption.  The
+        # result is a different function and its domain is not an
+        # assumption about the input.
+        rec = Differentiation.differentiate('\\ln(1+x)', 'x')
+        self.assertTrue(rec.get('ok'), rec.get('error'))
+        self.assertFalse(rec.get('assumptions'))
+
+    def test_a_limit_discharges_the_singularity_instead(self):
+        # NEGATIVE PIN.  A limit is about a punctured neighbourhood, so a
+        # removable singularity is exactly what the binder discharges --
+        # recording it would contradict the move being made.
+        rec = Limits.limit_rewrite(
+            '\\lim_{x \\to 1} \\frac{x^2-1}{x-1}', 'x+1')
+        self.assertTrue(rec.get('ok'), rec.get('error'))
+        self.assertFalse(rec.get('assumptions'))
+        self.assertEqual(
+            Limits.limit_substitute(rec['result'])['result'], '2')
 
 
 if __name__ == '__main__':

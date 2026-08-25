@@ -430,12 +430,19 @@ def _chains_to_goal(steps, final_id, goal_latex):
     of a value-bearing binder (definite integral, `\\lim`, bounded sum)
     does not establish that binder's value — no checked step ever consumed
     the bounds or approach point (live: a definite integral's cell showed
-    F(upper) alone as its green "verified" value)."""
+    F(upper) alone as its green "verified" value).
+
+    One root test is OP-AWARE, and it is the only one: a Leibniz-spelled
+    goal is established by a `differentiate` step of the same variable
+    whose own operand covers the goal's — see `_differentiate_establishes`.
+    `covers_goal` cannot answer that question because it reads expressions
+    only, and `d/dx X` restates X in no expression sense at all."""
     import primitives
     from ledger import _chain_links
     transforming = [s for s in steps if s.get('result') is not None]
     if not transforming:
         return False
+    goal_derivative = primitives.derivative_operator_parts(goal_latex)
     by_id = {s['id']: s for s in transforming}
     cur = by_id.get(final_id, transforming[-1])
     seen = set()
@@ -443,6 +450,9 @@ def _chains_to_goal(steps, final_id, goal_latex):
         seen.add(cur['id'])
         cur_input = cur.get('input') or ''
         if primitives.covers_goal(cur_input, goal_latex, establishes=True):
+            return True
+        if (goal_derivative is not None
+                and _differentiate_establishes(cur, goal_derivative)):
             return True
         prev = None
         for s in transforming:
@@ -452,6 +462,65 @@ def _chains_to_goal(steps, final_id, goal_latex):
                 prev = s
         cur = prev
     return False
+
+
+def _differentiate_establishes(step, goal_derivative):
+    """Whether this recorded step *is* the goal's derivative being taken.
+
+    The goal closure vocabulary is otherwise expression-shaped: a step's
+    input either restates the goal or it does not.  `\\frac{d}{dx} X` has no
+    such restatement — the Leibniz prefix is a READING CONVENTION over an
+    ordinary fraction (`primitives.derivative_operator_parts`), so no
+    expression predicate can see the operator, and `covers_goal` measured
+    False for every spelling of the live cells.  What answers the goal is
+    not an expression but a STEP: `differentiate(X, x)` has exactly the
+    semantics `d/dx(X) = result`, mechanically checked by an oracle leg
+    that shares nothing with the writing of X.
+
+    So the entry is deliberately three conjuncts and no more, one per datum
+    the goal's notation carries:
+
+    * the step's op is `differentiate` — the value came from taking a
+      derivative, not from a step that merely mentions one;
+    * its recorded `args['var']` is the goal operator's variable — the
+      binder's own datum was consumed, exactly as `establishes` demands of
+      an integral's bounds or a limit's approach point;
+    * its operand covers the goal's operand under the strict
+      `establishes` question, so a chain rooted at the bare BODY of a
+      value-bearing binder is refused here too (live negative: `diff` of
+      the bare integrand `\\sqrt{1+x^2}` must not answer
+      `d/dx \\int_0^{x^2}\\sqrt{1+t^2}\\,dt`).
+
+    The step's operand is read with the SAME `derivative_operator_parts`
+    the tactic itself used to decide what to differentiate, so the two
+    readings cannot disagree (the gen-68 span principle, and the reason
+    the `\\left(...\\right)` spelling needs no bracket-peeling anywhere:
+    the reader peels its own operand).  A step whose input reads as a
+    derivative in a DIFFERENT variable keeps its whole input as the
+    operand — `d/dx(d/dy Z)` is a second-order goal, not this one — which
+    is also why a second-derivative goal is not closed by one `diff`.
+
+    `diff` is the one binder-valued tactic whose EXPR argument is the
+    OPERAND rather than the binder expression (every `limit_*`, `sum_*`
+    and `integrate_*` takes the `\\lim`/`\\sum`/`\\int` itself), so a model
+    following the rendered signature literally lands on the body spelling.
+    That is the tactic's primary invocation, not a misspelling, and the
+    checker must accept it.
+
+    Steering only in what it ADMITS: nothing here checks arithmetic, and
+    the step it admits was checked by the oracle before it was recorded.
+    """
+    import primitives
+    goal_var, goal_operand = goal_derivative
+    if step.get('op') != 'differentiate':
+        return False
+    if (step.get('args') or {}).get('var') != goal_var:
+        return False
+    operand = step.get('input') or ''
+    spelled = primitives.derivative_operator_parts(operand)
+    if spelled is not None and spelled[0] == goal_var:
+        operand = spelled[1]
+    return primitives.covers_goal(operand, goal_operand, establishes=True)
 
 
 def command_names(sym, notation):

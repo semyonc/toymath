@@ -25,8 +25,11 @@ import re
 import threading
 
 import agent_config
+import cell_input
+import context_prewarm
 import observability
 import primitives
+import stop_nudge
 import strategy_routes
 import tactic_registry
 import tactic_skills
@@ -192,7 +195,8 @@ assumptions; results are
 
 
 def build_prompt(skill_path=_SKILL_PATH, plotting=False, prove_mode=False,
-                 proof_claim_id='c1', tikz=False, routes=()):
+                 proof_claim_id='c1', tikz=False, routes=(), preload='',
+                 preloaded=()):
     """Build the small always-on core prompt and skill catalog.
 
     `routes` are the strategy-route records whose shape matcher fired on this
@@ -202,6 +206,11 @@ def build_prompt(skill_path=_SKILL_PATH, plotting=False, prove_mode=False,
     instructions, rather than behind `load_skill`, because a route meant to
     prevent a premature open outcome cannot depend on the agent already having
     made the right discovery call.
+
+    `preload` is the subject-skill block a prewarm selection asked for,
+    already rendered through the same progressive renderer `load_skill` uses.
+    Conditional in exactly the same sense: with no selection the returned
+    prompt is byte-identical to the one this function has always built.
     """
     try:
         if os.path.abspath(skill_path) == os.path.abspath(_SKILL_PATH):
@@ -230,9 +239,14 @@ def build_prompt(skill_path=_SKILL_PATH, plotting=False, prove_mode=False,
         text += _TIKZ_RULES
     if prove_mode:
         text += _PROVE_RULES.replace('ROOT_CLAIM', proof_claim_id)
-    route_block = strategy_routes.render(routes)
+    # The route block names the subjects its stages need; a preloaded subject
+    # is already there, so it is dropped from that line rather than costing
+    # the executor a `load_skill` call that answers "already loaded".
+    route_block = strategy_routes.render(routes, loaded=preloaded)
     if route_block:
         text += '\n' + route_block
+    if preload:
+        text += '\n' + preload
     return text
 
 
@@ -260,13 +274,38 @@ class DoSession(object):
         self.plot_backend = plot_backend
         self.tikz_backend = tikz_backend
         self.start = len(self.ledger.steps)
+        # This run's ledger tag: branch markers are run-scoped, so an
+        # earlier cell's abandoned marker can never block or re-route the
+        # steps this session records.
+        self.run = self.ledger.next_run()
         self.selection_start = len(self.ledger.selections)
         self.result_override = None
         self.result_provenance = None
         self.result_selection = None
         self.open_selection = None
+        #: strategy-route records delivered to this run's initial developer
+        #: instructions. Read ONLY by the stop-reason nudge, which quotes one
+        #: of their stages back when a `set_open` reason names a blocker a
+        #: stage answers. Steering, exactly as the records themselves are.
+        self.delivered_routes = ()
+        #: the one nudge this run may issue, once issued
+        self.stop_nudge = None
+        #: why no nudge was issued, when `set_open` was called and none was
+        self.nudge_suppressed = None
+        # Progress-versus-refusal marks. A refusal "in the way" is a refused
+        # move with NO recorded step after it - measured: the recorded forced
+        # open had two refusals immediately before its `set_open`, while the
+        # premature ones had none at all, and a run that hits a refusal and
+        # recovers from it (eleven green calls after) is not blocked.
+        self._activity = 0
+        self._last_refusal = 0
+        self._last_progress = 0
         self.current_goal = None
         self.chain_goal = None
+        #: a bare cell's one formula, when it has exactly one. Read ONLY by
+        #: the last-step fallback, never by designation or by any tactic: it
+        #: is a hint about the instruction, not a requirement on the run.
+        self.implicit_goal = None
         self.proof_claim_id = None
         self.claim_start = len(self.ledger.claims)
         self.loaded_skills = {'core'}
@@ -399,6 +438,9 @@ class DoSession(object):
     def record(self, result):
         """Ledger a successful transforming result; always return the
         (possibly step-annotated) record."""
+        if result.get('ok') is False:
+            # a refused move: the engine declined to do what was asked
+            self.note_refusal()
         if result.get('ok') and result.get('op') in TRANSFORMING_OPS:
             with self._lock:
                 if self.closed:
@@ -411,17 +453,108 @@ class DoSession(object):
                     return refused
                 try:
                     step = self.ledger.record(
-                        result, goal=self.current_goal)
+                        result, goal=self.current_goal, run=self.run)
                 except ValueError as exc:
                     refused = dict(result)
                     refused['ok'] = False
                     refused['error'] = str(exc)
+                    self.note_refusal()
                     return refused
                 result = dict(result)
                 result['step'] = {'id': step['id'], 'hash': step['hash']}
+                self._activity += 1
+                self._last_progress = self._activity
                 if self.on_step is not None:
                     self.on_step(step)
         return result
+
+    # -- progress versus refusal ------------------------------------------
+    def note_refusal(self):
+        """Mark that a move or a designation was refused.
+
+        Called for every tactic result the engine handed back refused and
+        for every refused `set_result`. Deliberately NOT called for the
+        dispatcher's own bookkeeping refusals (an unloaded skill, an unknown
+        tactic name, a malformed argument list): those name their own repair
+        and stand between the agent and nothing. Narrative controls
+        (`comment`, `claim`, `conclude`) are out for the same reason - they
+        refuse the shape of the account, not a mathematical move, and the one
+        recorded run whose `conclude` was refused had refused tactics beside
+        it anyway.
+        """
+        with self._lock:
+            self._activity += 1
+            self._last_refusal = self._activity
+
+    def refusal_in_the_way(self):
+        """True when a refused move stands between the work and the stop.
+
+        The discriminator between a FORCED open (closure was mechanically
+        impossible, and pressing such a run to continue is pure harm) and a
+        premature one. Deliberately positional: a refusal the run recovered
+        from - a recorded step landed after it - is not in the way.
+        """
+        with self._lock:
+            return self._last_refusal > self._last_progress
+
+    def consider_stop_nudge(self, reason):
+        """At most one advisory retrieval per run, over delivered routes only.
+
+        Returns the rendered nudge text, or '' with `nudge_suppressed` set to
+        why there is none. Never raises, never records, and never affects the
+        open outcome, which is already committed by the time this runs.
+        """
+        with self._lock:
+            if self.stop_nudge is not None:
+                self.nudge_suppressed = 'already-nudged'
+                return ''
+            if not self.delivered_routes:
+                self.nudge_suppressed = 'no-route'
+                return ''
+        if self.refusal_in_the_way():
+            with self._lock:
+                self.nudge_suppressed = 'refusal-in-the-way'
+            return ''
+        ops = [step.get('op') for step in self.new_steps()]
+        try:
+            found = stop_nudge.retrieve(reason, self.delivered_routes, ops)
+            text = stop_nudge.render(found)
+        except Exception:
+            # steering must never be able to take a derivation down
+            found, text = None, ''
+        with self._lock:
+            if found is None or not text:
+                self.nudge_suppressed = 'no-match'
+                return ''
+            self.nudge_suppressed = None
+            self.stop_nudge = dict(found.metadata(),
+                                   steps_at=len(self.ledger.steps),
+                                   confirmed=False)
+            return text
+
+    def nudge_metadata(self):
+        """What the nudge did this run - descriptive run metadata only.
+
+        Always present, like the route metadata beside it, so a later reading
+        can tell an absent nudge from a suppressed one and a delivered one
+        from an ignored one.
+        """
+        with self._lock:
+            if self.stop_nudge is None:
+                return {'fired': False, 'suppressed': self.nudge_suppressed}
+            record = dict(self.stop_nudge)
+            confirmed = record.pop('confirmed', False)
+            steps_at = record.pop('steps_at', 0)
+            if self.result_override is not None:
+                response = 'designated'
+            elif confirmed:
+                response = 'confirmed'
+            elif len(self.ledger.steps) > steps_at:
+                response = 'continued'
+            else:
+                response = 'none'
+            record.update(fired=True, suppressed=None, response=response)
+            return record
 
     def new_steps(self):
         return self.ledger.steps[self.start:]
@@ -455,19 +588,21 @@ class DoSession(object):
         """Append a narrative note or structured branch marker and stream it."""
         with self._mutate():
             if from_step:
-                pending = self.ledger._pending_branch(self.current_goal)
+                pending = self.ledger._pending_branch(self.current_goal,
+                                                      self.run)
                 if pending is not None and from_step == pending['id']:
                     # the note annotates the pending marker itself — the
                     # agent meant a plain comment, not a second marker
                     # (markers do not stack); live agents hit this shape
                     step = self.ledger.record_comment(
-                        text, goal=self.current_goal)
+                        text, goal=self.current_goal, run=self.run)
                 else:
                     step = self.ledger.record_branch(
-                        from_step, text, goal=self.current_goal)
+                        from_step, text, goal=self.current_goal,
+                        run=self.run)
             else:
                 step = self.ledger.record_comment(
-                    text, goal=self.current_goal)
+                    text, goal=self.current_goal, run=self.run)
             if self.on_step is not None:
                 self.on_step(step)
         return step
@@ -489,10 +624,19 @@ class DoSession(object):
                 'this run already designated a certified result; the '
                 'outcome is not open')
         if self.open_selection is not None:
-            raise ValueError(
-                f'open outcome already recorded '
-                f'({self.open_selection["id"]}); stop, or continue only '
-                'to certify a result')
+            if self.stop_nudge is None:
+                raise ValueError(
+                    f'open outcome already recorded '
+                    f'({self.open_selection["id"]}); stop, or continue only '
+                    'to certify a result')
+            # This run was nudged to confirm the stop or continue. Confirming
+            # is the answer the nudge asked for, so it is accepted as it
+            # stands - refusing it would make an advisory question feel like
+            # a demand. Nothing new is recorded: the outcome already is, and
+            # a second selection would double-report one decision.
+            with self._mutate():
+                self.stop_nudge['confirmed'] = True
+            return self.open_selection
         if self.proof_claim_id is not None:
             root = self.ledger.get_claim(self.proof_claim_id)
             if root is not None and root.get('verdict') != 'open':
@@ -607,6 +751,81 @@ def _closed_reply(op, session):
         'ok': False, 'op': op, 'cancelled': True,
         'error': f'this run was stopped ({session.close_reason})',
     }, ensure_ascii=False)
+
+
+_DISCONNECTED_RESULT = (
+    'the last checked step is not connected to the requested expression; '
+    'feed recorded results forward verbatim and designate a step that '
+    'continues the derivation')
+
+
+def _reaches_chain_goal(session, provenance, steps=None):
+    """Whether result provenance closes the run's requested expression.
+
+    A plain ``do!`` run has no requested mathematical expression, while a
+    concluded claim supplies its own closure evidence.  Every other
+    value-producing command must carry an unbroken checked chain from the
+    expression the user supplied.
+
+    SHARED BY TWO CALL SITES with different provenance shapes: `set_result`
+    admission, where the claim leg is live (prove! mode with a chain_goal
+    also set), and the last-step fallback, where it is structurally dead
+    (that provenance is built with ``source: 'ledger'``).  A bare run's
+    guard is deliberately NOT expressed here — see `_reaches_implicit_goal`,
+    which the fallback consults on its own.  Widening this predicate would
+    move the claim leg too.
+    """
+    if session.chain_goal is None or provenance.get('source') == 'claim':
+        return True
+    from expr_commands import _chains_to_goal
+    return _chains_to_goal(
+        session.new_steps() if steps is None else steps,
+        provenance.get('step'), session.chain_goal)
+
+
+_BARE_DISCONNECTED = (
+    'the last checked step is not connected to %s, the expression this cell '
+    'asked about; it is checked work about something else — designate a step '
+    'that continues the derivation, or record an open outcome')
+
+
+def _reaches_implicit_goal(session, steps, step_id):
+    """Whether a BARE run's fallback step answers the cell's own formula.
+
+    A committed command supplies a `chain_goal` and its fallback must close
+    it.  A bare `do!` cell supplies no goal, so the harness has been free to
+    hand back whichever step happened to be last — and that guess is what
+    presented the INTEGRAND `x^2 e^x` as the value of `\\int x^2 e^x dx`,
+    labelled verified, because the model's last move was to check its own
+    work by differentiating (measured; the same run under a committed
+    command was already refused as disconnected).
+
+    Applies to the FALLBACK only.  An explicit `set_result` on a bare run is
+    the model affirmatively designating during free-form exploration and
+    stays unguarded; this is the harness guessing, and only the guess needs
+    a reason to believe its answer is about the question.
+
+    Two conditions, and the second is what makes the first safe to use:
+
+    1.  The instruction holds exactly ONE formula (`cell_input.sole_formula`).
+        Zero or several, and there is no implicit goal.
+    2.  Some step of this run CORROBORATES that formula by chaining to it.
+        The extractor guesses fragment boundaries, so a wrong guess must
+        cost nothing: an uncorroborated goal is treated as no goal, leaving
+        today's behaviour.  Measured on this repository's own notebooks —
+        the stray `n \\gt 1` picked out of an unreadable `aligned` block is
+        corroborated by nothing, and a chain rooted at one SIDE of a
+        `show that A = B` cell does not cover the equation either, so both
+        keep the fallback they have today rather than losing it to a
+        boundary error.
+    """
+    if session.chain_goal is not None or session.implicit_goal is None:
+        return True
+    from expr_commands import _chains_to_goal
+    goal = session.implicit_goal
+    if not any(_chains_to_goal(steps, s['id'], goal) for s in steps):
+        return True                     # no evidence the goal is the real ask
+    return _chains_to_goal(steps, step_id, goal)
 
 
 def _with_figure_id(reply, delivery, replaces):
@@ -747,31 +966,29 @@ def make_api(session):
         try:
             primitives.parse_latex(expr)
         except primitives.PrimitiveError as exc:
+            session.note_refusal()
             return json.dumps({'ok': False, 'op': 'set_result',
                                'error': str(exc)}, ensure_ascii=False)
         mapped = session.root_statement_endpoint(expr)
         if mapped is not None:
             expr = mapped
         provenance = session.designate_result(expr)
-        if (provenance is not None and session.chain_goal is not None
-                and provenance.get('source') != 'claim'):
-            # admission mirrors the composite closure gate: an inline
-            # command (int!, diff!, ...) will refuse a final value whose
+        if provenance is not None and not _reaches_chain_goal(
+                session, provenance):
+            # Admission mirrors the command closure gate: any saved command
+            # will refuse a final value whose
             # step is not connected to the requested expression by a
             # checked chain — refuse it HERE, while the agent can still
             # repair (live: a retyped final spelling severed the chain
             # and the run only learned after it had ended)
-            from expr_commands import _chains_to_goal
-            if not _chains_to_goal(session.new_steps(),
-                                   provenance.get('step'),
-                                   session.chain_goal):
-                return json.dumps({'ok': False, 'op': 'set_result',
-                                   'error': (
-                    'value is established but its step is not connected '
-                    'to the requested expression by a checked chain; '
-                    'select the result of a step that continues the '
-                    'derivation (feed recorded results forward verbatim '
-                    'instead of retyping them)')}, ensure_ascii=False)
+            session.note_refusal()
+            return json.dumps({'ok': False, 'op': 'set_result',
+                               'error': (
+                'value is established but its step is not connected to '
+                'the requested expression by a checked chain; select the '
+                'result of a step that continues the derivation (feed '
+                'recorded results forward verbatim instead of retyping '
+                'them)')}, ensure_ascii=False)
         if provenance is None:
             if session.proof_claim_id is not None:
                 root = session.ledger.get_claim(session.proof_claim_id)
@@ -788,6 +1005,7 @@ def make_api(session):
                 error = ('value is not mechanically equivalent to any '
                          'result in the shared ledger; use a tactic to '
                          'establish it or select an earlier ledger result')
+            session.note_refusal()
             return json.dumps({'ok': False, 'op': 'set_result',
                                'error': error}, ensure_ascii=False)
         try:
@@ -795,6 +1013,7 @@ def make_api(session):
                 session.result_selection = session.ledger.record_selection(
                     expr, provenance, goal=session.current_goal)
         except ValueError as exc:
+            session.note_refusal()
             return json.dumps({'ok': False, 'op': 'set_result',
                                'error': str(exc)}, ensure_ascii=False)
         session.result_override = expr
@@ -815,14 +1034,25 @@ def make_api(session):
                 move and what was tried; wrap each formula in $...$ so
                 the notebook renders it.
         """
+        already_open = session.open_selection is not None
         try:
             selection = session.set_open(reason)
         except ValueError as exc:
             return json.dumps({'ok': False, 'op': 'set_open',
                                'error': str(exc)}, ensure_ascii=False)
-        return json.dumps({'ok': True, 'op': 'set_open', 'outcome': 'open',
-                           'selection': selection['id']},
-                          ensure_ascii=False)
+        reply = {'ok': True, 'op': 'set_open', 'outcome': 'open',
+                 'selection': selection['id']}
+        if already_open:
+            # the second call of a nudged run: the stop stands as recorded
+            reply['confirmed'] = True
+            return json.dumps(reply, ensure_ascii=False)
+        # The outcome is committed above, by the ordinary path, BEFORE this
+        # runs: the nudge is a note riding the reply and can never bar an
+        # open. At most one per run.
+        nudge = session.consider_stop_nudge(reason)
+        if nudge:
+            reply['nudge'] = nudge
+        return json.dumps(reply, ensure_ascii=False)
 
     def plot(code: str, caption: str, replaces: str = '') -> str:
         """Render an unverified matplotlib/seaborn/plotly illustration.
@@ -1086,25 +1316,61 @@ def _stated_premises(premises, chain_goal):
     task is not a given (live: a one-step FTC cell reported "rests on 1
     stated premise" naming its own d/dx input). Typed coefficients and
     other genuine givens never cover the goal, so they always survive;
-    with no goal to compare (plain do!), every premise stands."""
+    with no goal to compare (plain do!), every premise stands.
+
+    The OPERAND of a Leibniz-spelled goal is such a piece, and it needs
+    the goal's one reader to be seen at all: `covers_goal` reads
+    expressions, and `\\frac{d}{dx} X` restates X in no expression sense
+    (measured False for every spelling of the live cells).  Once a
+    `differentiate` step of the body closes such a goal, the body is the
+    step's input and no step produced it — so without this the cell that
+    motivated the docstring above reports its own subject as a given
+    whenever the model spells `diff`'s argument the way the signature
+    asks.  Same reader as the closure rule and the tactic
+    (`derivative_operator_parts`), so the premise line and the chain
+    cannot disagree about what the goal wraps."""
     if chain_goal is None:
         return premises
-    return [p for p in premises
-            if not primitives.covers_goal(p['input'], chain_goal)]
+    goal_derivative = primitives.derivative_operator_parts(chain_goal)
+    goal_operand = goal_derivative[1] if goal_derivative else None
+
+    def restates(premise):
+        if primitives.covers_goal(premise['input'], chain_goal):
+            return True
+        return (goal_operand is not None
+                and primitives.covers_goal(premise['input'], goal_operand))
+
+    return [p for p in premises if not restates(p)]
 
 
 def run_instruction(instruction, ledger=None, on_step=None, model=None,
                     max_turns=DEFAULT_MAX_TURNS, on_plot=None,
                     plot_backend=None, proof_goal=None, tikz_backend=None,
                     model_name=None, providers=(), chain_goal=None,
-                    budget=None, grace_period=None, backend=None, route=None):
+                    budget=None, grace_period=None, backend=None, route=None,
+                    prewarm=None):
     """Run one do! instruction through the agent.
 
     Returns {ok, status, steps, assumptions, premises, final_result,
     final_provenance, branch_topology, abandoned_paths, figures,
-    figure_error, summary[, error]}.
-    `premises` are the inputs this run stated rather than derived — the
-    boundary of what it checked.
+    figure_error, summary, strategy_routes, strategy_route_stages,
+    context_prewarm[, error]}.
+    The last three are non-ledger run metadata: which recorded strategy routes
+    were delivered to this run, which of their required stages the finished
+    ledger reached, and what the preparation stage selected. Descriptive only
+    — a heuristic match over instruction text and a model's selection gate
+    nothing.
+
+    `prewarm` forces the preparation stage on or off for this run; by default
+    it follows `TOYMATH_PREWARM`. With it off, the executor's initial
+    developer instructions are byte-identical to what they were before the
+    stage existed.
+    `premises` are the inputs no recorded step of this run produced — the
+    boundary of what it checked. An entry carrying `derived_from` is NOT a
+    stated premise: it is a structural member (a system row, a conjunct) of
+    the named earlier step's CHECKED result, retyped only because the
+    per-unknown tactics cannot consume a whole system. Presentation must
+    count the two apart and drop neither (`ledger.split_premises`).
     `steps` are the ledger steps this run added; `final_result` is the
     cell's chainable value. Successful figures are returned as run-local
     illustration records and also reach the optional
@@ -1122,6 +1388,7 @@ def run_instruction(instruction, ledger=None, on_step=None, model=None,
     None, and a verified candidate appears only as a labelled
     `partial_result`.
     """
+    prewarm = context_prewarm.enabled() if prewarm is None else bool(prewarm)
     if route is not None:
         # notebook-local routing: backend, model, and provider order travel
         # together so a run cannot mix one backend with another's model
@@ -1136,6 +1403,17 @@ def run_instruction(instruction, ledger=None, on_step=None, model=None,
                               on_plot=on_plot, plot_backend=plot_backend,
                               tikz_backend=tikz_backend,
                               proof_goal=proof_goal, chain_goal=chain_goal)
+    if chain_goal is None:
+        # A bare cell states no goal, so the fallback has nothing to check
+        # its guess against. Read the cell's own formula, when it has exactly
+        # one, purely so the fallback can ask whether its value is about the
+        # question. Never a requirement on the run: it gates no tactic, no
+        # designation and no replay, and a run whose steps do not corroborate
+        # it is left exactly as permissive as before.
+        try:
+            session.implicit_goal = cell_input.sole_formula(instruction)
+        except Exception:
+            session.implicit_goal = None
     budget = budget if budget is not None else AgentBudget()
     cancellation = CancellationToken()
     backend = resolve_backend(backend=backend, model=model,
@@ -1153,6 +1431,41 @@ def run_instruction(instruction, ledger=None, on_step=None, model=None,
     if matched:
         trace_metadata['strategy_routes'] = ','.join(
             route['id'] for route in matched)
+    # The preparation stage: one selection call on this run's own backend and
+    # model, before the executor exists. It ADDS to the lexical match and can
+    # never subtract from it, it writes nothing the parser did not already
+    # know, and every failure path leaves the run exactly as it was before
+    # this stage existed.
+    selection = context_prewarm.prewarm(
+        instruction, backend, cancellation=cancellation,
+        routes=strategy_routes.load(), trace_metadata=dict(trace_metadata),
+        model=model_name) if prewarm else context_prewarm.disabled()
+    if cancellation.cancelled:
+        # Stop pressed during preparation: the executor is never started, and
+        # the cell ends as a clean interrupted run with nothing recorded.
+        session.close(cancellation.reason or USER)
+        observability.flush()
+        return _with_route_metadata(
+            finalize_session(
+                session,
+                agent_base.AgentOutcome(
+                    status=agent_base.status_for_reason(cancellation.reason)),
+                max_turns=max_turns),
+            matched, selection, (), ())
+    preload, preloaded, dropped = context_prewarm.preload_markdown(
+        selection.skills)
+    # a preloaded subject is loaded: its tactics must run without the
+    # executor first calling load_skill for content it already has
+    session.loaded_skills.update(preloaded)
+    delivered = context_prewarm.union(matched, selection.routes)
+    # what the run was actually given is what a stop reason may be answered
+    # from: the nudge quotes a delivered stage, never the wider library
+    session.delivered_routes = delivered
+    if delivered != matched:
+        trace_metadata['strategy_routes'] = ','.join(
+            route['id'] for route in delivered)
+    if preloaded:
+        trace_metadata['preloaded_skills'] = ','.join(preloaded)
     request = AgentRequest(
         instruction=instruction,
         developer_instructions=build_prompt(
@@ -1160,7 +1473,7 @@ def run_instruction(instruction, ledger=None, on_step=None, model=None,
             tikz=session.tikz_backend is not None,
             prove_mode=proof_goal is not None,
             proof_claim_id=(session.proof_claim_id or 'c1'),
-            routes=matched),
+            routes=delivered, preload=preload, preloaded=preloaded),
         dispatcher=dispatcher,
         cancellation=cancellation,
         model=model_name,
@@ -1190,9 +1503,29 @@ def run_instruction(instruction, ledger=None, on_step=None, model=None,
         session.close(cancellation.reason or USER)
     observability.flush()
     result = finalize_session(session, outcome, max_turns=max_turns)
-    # Non-ledger run metadata, always present: a later failure can then say
-    # whether guidance was absent, mismatched, or delivered and ignored.
-    result['strategy_routes'] = [route['id'] for route in matched]
+    return _with_route_metadata(result, delivered, selection, preloaded,
+                                dropped)
+
+
+def _with_route_metadata(result, delivered, selection, preloaded, dropped):
+    """Attach the run's non-ledger routing and preparation metadata.
+
+    Always present: a later failure can then say whether guidance was absent,
+    mismatched, or delivered and ignored - and, with the reach report,
+    whether a delivered route's required stages actually ran. All of it is
+    DESCRIPTIVE. None of it gates designation, admission or replay: a route
+    match is a heuristic over instruction text and a prewarm selection is a
+    model's guess, and this is exactly where such judgements must not become
+    authority.
+
+    `context_prewarm` is what makes the gen-32 scar attributable now that
+    every run's context can differ: it records which skills were preloaded,
+    which record the selection added, and - when the stage fell back - why.
+    """
+    result['strategy_routes'] = [route['id'] for route in delivered]
+    result['strategy_route_stages'] = strategy_routes.required_stage_reach(
+        delivered, [step.get('op') for step in result.get('steps') or ()])
+    result['context_prewarm'] = selection.metadata(preloaded, dropped)
     return result
 
 
@@ -1228,13 +1561,37 @@ def _designated_result(session, steps):
     last_transform = next((s for s in reversed(steps)
                            if s.get('result') is not None), None)
     if last_transform is not None:
-        # fallback, not a designation: the step is verified, but nothing
-        # says its result answers the instruction — consumers that need a
-        # goal-covering value (inline expr commands) must check the chain
-        return last_transform['result'], {
+        # Fallback, not a designation: the step is verified, but nothing
+        # says its result answers the instruction.  When a saved command
+        # supplied a mathematical goal, the fallback must close it too.
+        provenance = {
             'status': 'verified', 'source': 'ledger',
             'step': last_transform['id'], 'method': 'last-step',
         }
+        if not _reaches_chain_goal(session, provenance, steps=steps):
+            # The admission check already lets the agent repair a detached
+            # set_result call.  If it stops instead, the same detached step
+            # must not re-enter through the undesignated fallback.
+            return None, {
+                'status': 'unverified', 'source': 'ledger',
+                'step': last_transform['id'],
+                'method': 'last-step-disconnected',
+                'reason': _DISCONNECTED_RESULT,
+            }
+        if not _reaches_implicit_goal(session, steps, last_transform['id']):
+            # Same refusal for a bare cell whose one formula the run itself
+            # worked on: the guess that "last" means "the answer" has been
+            # contradicted by the run's own chaining.  Deliberately the same
+            # outcome shape as above — no new outcome category — with the
+            # compared expression named so the reason is checkable.
+            return None, {
+                'status': 'unverified', 'source': 'ledger',
+                'step': last_transform['id'],
+                'method': 'last-step-disconnected',
+                'implicit_goal': session.implicit_goal,
+                'reason': _BARE_DISCONNECTED % session.implicit_goal,
+            }
+        return last_transform['result'], provenance
     return None, None
 
 
@@ -1252,19 +1609,43 @@ def finalize_session(session, outcome, max_turns=None):
         final_provenance=(None if session.result_selection is not None
                           else provenance),
         marker_ids=marker_ids)
+    # Run-scoped ids, shared by the assumption line and the premise line
+    # below: `presentation_topology` reads the WHOLE shared notebook ledger
+    # (correct for the ledger's own views), so a run that put nothing on the
+    # displayed spine must not inherit that spine as its own report.
+    run_steps = [s for s in steps if s.get('result') is not None]
+    run_ids = [s['id'] for s in run_steps]
+    spine = [sid for sid in topology['spine'] if sid in set(run_ids)]
     if provenance and provenance.get('status') == 'unverified':
         final_assumptions = []
-    elif topology['spine']:
+    elif spine:
+        # this run reached the displayed spine, so the answer rests on the
+        # WHOLE chain - including any earlier cell's steps it continued from,
+        # whose conditions really do still condition this result. Dropping
+        # them would understate what a certified answer assumes.
         final_assumptions = topology['spine_assumptions']
     else:
-        final_assumptions = list(session.ledger.assumptions)
-    # premises this run STATED rather than derived: the boundary of what it
-    # checked. Restricted to steps this run recorded, so a shared notebook
+        # No chain of this run's own: an open outcome, a cancelled cell, or a
+        # run whose every call was refused. Report the conditions THIS RUN
+        # recorded rather than the shared ledger's whole list (live: a cell
+        # that stopped open with one assumption-free step rendered sixteen
+        # conditions from earlier cells above its own "outcome: open"
+        # banner). Same helper the spine uses, so a `cases_assemble` in this
+        # run still discharges the hypotheses it consumed - a raw union
+        # would re-list mutually exclusive case hypotheses as joint ones.
+        from ledger import _chain_assumptions
+        final_assumptions = _chain_assumptions(run_steps)
+    # the boundary of what this run checked: inputs no recorded step produced,
+    # each already labelled by the ledger as stated or as a retyped part of an
+    # earlier checked result. Restricted to steps this run recorded, so a shared notebook
     # ledger does not re-attribute an earlier cell's givens to this one.
-    run_ids = [s['id'] for s in steps if s.get('result') is not None]
-    spine = [sid for sid in topology['spine'] if sid in set(run_ids)]
+    # A run that recorded no result-bearing step stated NOTHING: pass the
+    # empty id list through rather than falling back to the whole-ledger
+    # scan (live: a run whose every tactic call was refused reported an
+    # earlier cell's integrand as its own stated premise, and a
+    # figure-only cell claimed to rest on every prior cell's givens).
     final_premises = _stated_premises(
-        session.ledger.premises(spine or run_ids or None),
+        session.ledger.premises(spine or run_ids),
         session.chain_goal)
     figure_events = session.figure_events()
     figures = [{'id': event['id'], 'caption': event['caption'],
@@ -1288,6 +1669,10 @@ def finalize_session(session, outcome, max_turns=None):
            'abandoned_paths': topology['abandoned_paths'],
            # Run-local UI artifacts only; never ledger evidence or replay.
            'figures': figures, 'figure_error': figure_error,
+           # what the stop-reason nudge did, if the run stopped open. Run
+           # metadata beside the route metadata, and read the same way: it
+           # gates nothing and appears in no step.
+           'stop_nudge': session.nudge_metadata(),
            'summary': None}
     if outcome.cancelled:
         return _finalize_cancelled(out, outcome, final, provenance)

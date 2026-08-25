@@ -108,6 +108,34 @@ round-off — and a gap that does not clear that noise leaves the point undecide
 rather than accusing. Undecided points are counted (`unresolved_points`), and a
 comparison where no point could resolve is `skipped`, never `disagree`.
 
+A `domain-differs` verdict answers to the same rule. A point where exactly one
+side is defined is a definedness witness, but a run that never once evaluated
+both sides has not compared them, so with no common sample behind it the
+comparison is `skipped` — naming the missing evidence — rather than a verdict.
+
+Which points exist to be compared is decided before sampling, not draw by
+draw. `\binom{n}{k}` and `n!` are undefined off the integers, so a variable
+standing bare in such a slot is elected integer-valued and sampled there; the
+check then reports `sampled_domain: integer`, and every verdict built on it
+says so, because equality on the integers is a narrower claim than equality on
+the reals. The election is deliberately conservative: only a bare symbol counts
+as proof (`\binom{2n}{2}` elects nothing, since an integral `2n` does not make
+`n` one) and a name bound by a big operator is never elected. Electing too
+little only costs reach — the check falls back to sampling a superset of the
+domain — while electing too much would test less than the common domain, so
+the rule is chosen to make that direction unreachable rather than unlikely.
+
+Inside that domain the oracle follows the standard conventions, because a
+deviation on the *domain* is not a quiet loss of reach: it turns into a
+`domain-differs` verdict, which reads as `no`. `\binom{n}{k}` is `0` when `k`
+is out of range — there are no ways to choose more than everything — so
+Pascal's rule and the polynomial forms of `\binom{n}{2}`, `\binom{n}{3}`
+certify instead of being refused at `n = 0`. Where two standard readings
+genuinely disagree the oracle refuses rather than choosing: a negative upper
+index is `1` under the generalized falling-factorial convention and undefined
+under the combinatorial one, so `\binom{-1}{2}` is a domain error and stays a
+notation decision.
+
 Canonical rational comparison is exact. Outside the rational fragment,
 `equal_exprs` may use shared opaque atoms for conclusive canonical equality and
 independent numeric sampling for probabilistic evidence. Canonical inequality
@@ -206,9 +234,16 @@ classifies the source step with its own dead route. Either way the step
 persists a hash-checked marker/source edge, derived from ledger order rather
 than a hidden mutable cursor. Step-to-step chain continuity uses the same
 structural convention, so a linear substitution workflow presents as one
-spine. A marker at the end of a partial session remains
-valid but visibly awaits its continuation. Legacy marker files without the
-target half derive the same edge deterministically during replay.
+spine. A marker constrains only the run that recorded it: notebook steps
+carry their session's run tag, so a run that ends with its marker still
+pending leaves later cells on the shared ledger unconstrained — recording,
+replay, and edge presentation all stop at the run boundary, and the
+abandoned marker is shown unresolved rather than resumed by unrelated work.
+Untagged steps (the CLI's session files, older ledgers) share one run and
+keep the original whole-file behaviour. A marker at the end of a partial
+session remains valid but visibly awaits its continuation. Legacy marker
+files without the target half derive the same edge deterministically during
+replay.
 
 `set_result` appends a separate selection record containing the chosen value
 and its already-validated step or claim provenance. The selection is
@@ -218,15 +253,36 @@ outcome (a selection that selects no value) whose only content is a capped
 reason naming the missing move. It is sound because it claims nothing about
 the mathematics — "this session exhibits no certified result" is decidable
 from the ledger itself — and a later certified selection supersedes it for
-display. An unresolved exploration marker at an open ending is presented as
+display. When a run was delivered a strategy route and its stated reason names
+a blocker one of that route's stages answers, the reply to `set_open` carries
+one advisory note quoting that stage verbatim. The outcome is recorded first,
+by the ordinary path: the note can never bar an open, at most one is issued
+per run, calling `set_open` again confirms the stop, and a run whose stated
+reason came after an engine refusal is never nudged at all. What fired is run
+metadata (`stop_nudge`), never ledger content. An unresolved exploration marker at an open ending is presented as
 left unresolved rather than awaiting continuation. A concluded claim or the
 latest selection determines the displayed spine. Markdown and notebook output
 collapse each marker-classified off-spine route behind its source and reason,
 while retaining every checked step in an expandable body; assumptions from a
-dead route do not condition the selected final result. Exploration topology
+dead route do not condition the selected final result. A run's assumptions
+line is scoped like its premise report: a run that reaches the displayed
+spine states the conditions of the whole chain its answer rests on, including
+those of an earlier cell's steps it continued from, while a run that reaches
+no chain of its own — one that ended open, was stopped, or had every call
+refused — states only what its own steps recorded, rather than the shared
+ledger's whole accumulated list. Case hypotheses a `cases_assemble`
+discharged stay discharged in either shape. Exploration topology
 remains comment-grade annotation and is deliberately distinct from future
 assumption-bearing mathematical case splits. The ledger stays append-only:
 checked work on an abandoned path is never deleted.
+
+A saved notebook command also carries the mathematical expression the user
+supplied as its run goal. A designated value, or an undesignated last-step
+fallback, is exposed as the command's result only when an unbroken checked
+chain reaches back to that expression. A disconnected designation is refused
+while the agent can repair it; stopping after that refusal does not let the
+same value re-enter through the fallback. Bare free-form `do!` has no inferred
+mathematical goal and remains deliberately permissive at this boundary.
 
 Rich ledger views derive one additional presentation spelling without changing
 the replayable record: an agent's explicit keyboard multiplication `*` renders
@@ -362,7 +418,17 @@ writer, comparer, and replicator landmines.
   ending at a wrong answer, and the recorded assembly agrees because it
   verifies values against the *stated* target. `Ledger.premises` lists such
   inputs in every view; a claim closed from one carries the
-  `derived-from-premise` shape and stays conditional on it. A designated
+  `derived-from-premise` shape and stays conditional on it. A run's own
+  premise report covers only the steps that run recorded — a run that
+  recorded no result-bearing step stated nothing, rather than inheriting
+  every earlier cell's givens from the shared ledger. An input the session
+  itself already produced is not counted as an assertion: when a step's input
+  is a structural member of an earlier *checked* result — a row of a comma
+  system, a conjunct of a `\land` conjunction — it is reported as retyped
+  from that step rather than as a stated premise. That relabelling is
+  provenance, decided from the notation alone with no oracle and no value
+  equality, so a fabricated row that merely *resembles* a checked one still
+  counts against the boundary. It is listed, never hidden. A designated
   result that records no claim currently gets no equivalent marking, and a
   premise containing free variables cannot be refuted by evaluation. Prefer a
   derivation whose premises are the problem statement alone.
@@ -408,6 +474,22 @@ writer, comparer, and replicator landmines.
   divergence, and a divergent integral has no finite limit step to
   cite in the first place. Interior singularities and doubly-infinite
   intervals still have no closing tactic.
+- An INDEFINITE by-parts chain terminates through
+  `integrate_by_parts_close`, which folds the recorded value of a
+  by-parts step's remaining integral back into that step: `u v - ∫v du`
+  becomes `u v - (that value)`. It cites two ledger steps — the
+  `integrate_by_parts` step being closed and the step establishing its
+  remainder — and re-derives the split from u and dv rather than reading
+  a recorded `u v` back. The link between them is mechanical equality of
+  the two integrands, not of their spellings, so a remainder reached
+  through `integrate_rewrite` still counts; the folded result is then
+  checked as an antiderivative of the original integrand in its own
+  right, by the same independent central-difference leg. Constants of
+  integration do not accumulate: each fold absorbs the one riding on the
+  value it consumes and emits exactly one, and a trailing symbol that is
+  free in the integrand is a parameter, never absorbed. Nested splits
+  close innermost first. Reduction-shaped results (a remaining integral
+  carrying a coefficient) have no fold yet.
 - Integration by parts extends over a definite or improper interval
   through `integrate_by_parts_definite`, assembled from recorded
   pieces: an antiderivative of dv (re-verified by differentiation),
@@ -452,8 +534,22 @@ writer, comparer, and replicator landmines.
   under the integral sign is not in the rule set — as is an unevaluated
   indefinite integral, which the derivative rules never reach across. The
   Leibniz operator spelling `\frac{d}{d x} (...)` is a reading convention
-  at the differentiate boundary (and diff! variable inference), not a
-  notation node; elsewhere it remains an ordinary fraction.
+  with exactly three consumers — the `differentiate` tactic, diff! variable
+  inference, and goal closure — not a notation node; elsewhere it remains an
+  ordinary fraction.
+- Goal closure is the third of those consumers because a command asked in
+  Leibniz notation is answered by a step, not by an expression. `diff` is
+  the one binder-valued tactic whose argument is the OPERAND rather than the
+  binder expression, so a model following its signature calls it on the
+  integral, and no expression predicate can see that the recorded input is
+  what the requested `d/dx` wraps. A `differentiate` step closes such a goal
+  when its recorded variable is the operator's and its operand covers the
+  goal's operand — nothing looser: the wrong variable, a chain rooted off
+  the operand, the bare integrand of a definite integral, and a
+  second-derivative ask all stay disconnected. It admits a step; it checks
+  no arithmetic, and the step it admits was already checked by the oracle.
+  All three consumers call the same reader, so what the tactic
+  differentiated and what the goal asked for cannot be read differently.
 - Matrix arithmetic is literal-only and cell-wise: the named tactics add,
   scale, multiply (ordered, exactly two factors), transpose, and take 2x2
   determinants of written-out matrices, delegating each cell to checked

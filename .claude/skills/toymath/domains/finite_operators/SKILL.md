@@ -79,6 +79,22 @@ converge absolutely needs the value route or stays honestly open.
 Goal: express `\prod_{k=1}^{n} \frac{2k-1}{2k}` in factorials. Propose the
 ratio directly: `prod_closed_form` with `\frac{(2n)!}{2^{2n}(n!)^2}`. The
 check compares literal products against the proposal at integer `n` and
-records `n \in \mathbb{Z}, n \ge 0`. Do not argue the identity in prose and
-do not expect `equal` to certify it — the bound is integer-valued, which is
-exactly what this named tactic records.
+records `n \in \mathbb{Z}, n \ge 0`. Do not argue the identity in prose.
+
+`equal` can now CONFIRM a form like this one, because the `n!` in it is
+undefined off the integers and the oracle samples where the expression
+lives; the answer says "integer domain only" when it does. Read that as a
+second opinion, not as a substitute: `equal` is a query, so its verdict
+never enters the ledger, and only the named tactic records `n \in \mathbb{Z}`
+as an assumption on a step. A proposal with no factorial or binomial in it
+— a plain `\sum` closed form, say — still gets `unknown` from `equal`, and
+the named tactic remains the only route.
+
+A finite operator whose body has no value at an index inside its own range
+has no value either, and the tactics refuse it by name rather than checking
+something else. `\sum_{k=1}^{n} \frac{k^2-1}{k-1}` is the shape: the `k = 1`
+term is `0/0`, so the sum as written does not exist. Cancelling the factor
+first does not rescue it — `sum_rewrite` refuses that too, because under a
+binder the cancelled point is a TERM, not the measure-zero exclusion
+`expand` records as an assumption on a plain expression. Move the lower
+bound past the index, or state the sum you actually mean.

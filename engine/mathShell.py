@@ -331,7 +331,7 @@ class MathShell(object):
         instruction = prompt_commands.render(cmd, resolved)
         proof_goal = resolved if cmd.mode == 'prove' else None
         self.exec_do(instruction, execution_count, add_to_history,
-                     proof_goal=proof_goal)
+                     proof_goal=proof_goal, chain_goal=resolved)
         return True
 
     def has_expr_command(self, text):
@@ -946,14 +946,29 @@ class MathShell(object):
         if not res.get('premises'):
             return
         import primitives
-        stated = ', '.join(
-            f'\\({primitives.display_latex(p["input"])}\\)'
-            for p in res['premises'])
-        count = len(res['premises'])
-        display(HTML(
-            f'<div style="color:#888">rests on {count} stated '
-            f'premise{"s" if count != 1 else ""}, not derived here: '
-            f'{stated}</div>'))
+        import ledger as ledger_mod
+        # a retyped row of a system this run itself produced and checked is
+        # the engine's own bookkeeping, not an assertion — it is shown on its
+        # own line rather than inflating the count the reader trusts
+        stated_premises, part_premises = ledger_mod.split_premises(
+            res['premises'])
+        if stated_premises:
+            stated = ', '.join(
+                f'\\({primitives.display_latex(p["input"])}\\)'
+                for p in stated_premises)
+            count = len(stated_premises)
+            display(HTML(
+                f'<div style="color:#888">rests on {count} stated '
+                f'premise{"s" if count != 1 else ""}, not derived here: '
+                f'{stated}</div>'))
+        if part_premises:
+            parts = ', '.join(
+                f'\\({primitives.display_latex(p["input"])}\\) '
+                f'(part of {p["derived_from"]})'
+                for p in part_premises)
+            display(HTML(
+                f'<div style="color:#888">retyped from checked results: '
+                f'{parts}</div>'))
 
     def _show_assumptions(self, assumptions):
         # alternative case hypotheses are listed apart: they hold one
@@ -1044,7 +1059,7 @@ class MathShell(object):
             f'answer:</div><div>${_display_latex(partial)}$</div>'))
 
     def exec_do(self, instruction, execution_count, add_to_history,
-                proof_goal=None):
+                proof_goal=None, chain_goal=None):
         import agent_do
         if not instruction:
             self._do_error('empty instruction')
@@ -1063,6 +1078,7 @@ class MathShell(object):
             res = agent_do.run_instruction(instruction, ledger=self.ledger,
                                            on_step=on_step,
                                            proof_goal=proof_goal,
+                                           chain_goal=chain_goal,
                                            route=self.route)
         except agent_do.DoAgentError as e:
             self._do_error(str(e))
@@ -1113,6 +1129,13 @@ class MathShell(object):
                 'certified result in this session.</strong> '
                 + _html.escape(open_prov.get('reason', ''))
                 + ' <em>(unverified reason)</em></div>'))
+        elif (not res.get('final_result')
+              and open_prov.get('method') == 'last-step-disconnected'):
+            display(HTML(
+                '<div style="color:#b00020"><strong>outcome: no '
+                'goal-connected result.</strong> '
+                + _html.escape(open_prov.get('reason', ''))
+                + '</div>'))
         if res['final_result']:
             provenance = res.get('final_provenance') or {}
             if provenance.get('status') == 'unverified':

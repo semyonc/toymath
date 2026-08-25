@@ -31,6 +31,8 @@ Two layers coexist:
 | `engine/tactic_registry.py` | Single allowlist/schema for tactic invocation, CLI generation, replay dispatch, provenance validation, and skill ownership |
 | `engine/tactic_skills.py` | Discovery and progressive rendering of committed domain skills |
 | `engine/strategy_routes.py`, `engine/strategy_routes.yaml` | Strategy route records: one schema-validated record per known problem shape, a hybrid shape matcher, and the conditional renderer that appends a matching route to a run's initial developer instructions |
+| `engine/stop_nudge.py` | The stop-reason nudge: lexical retrieval of the delivered route stage that answers a `set_open` reason, guarded by the refusal witness, and the advisory reply that quotes it |
+| `engine/context_prewarm.py` | The preparation stage: one tool-less model call selects the run's skills and route record from a library manifest before the executor starts; strict closed-set parser, union with the lexical match, fail-open fallback |
 | `engine/polyrat.py` | Canonical core for the rational fragment: sparse `Poly`, `RatFunc` with cancellation, `to_ratfunc`/`ratfunc_to_notation` |
 | `engine/ledger.py` | Step ledger: JSON persistence, assumption accumulation, replay verification |
 | `toymath_cli.py` | Agent-facing CLI; one deterministic JSON object per call |
@@ -108,6 +110,98 @@ Two layers coexist:
   DAG alone would have nothing to look at. LANDMINE: the stage field naming
   the sub-object is `target`, not `on` — YAML 1.1 resolves a bare `on:` key
   to the boolean `True`; the schema rejects it by name.
+  A record may NOT hardcode the `symbols` it matches (schema-rejected by name,
+  same defensive shape): matching is symbol-generic via `asked_symbol_count`,
+  because the shipped record's `[A, B, C]` made the same problem posed in
+  `\alpha,\beta,\gamma` a non-match. Matching carries TWO metrics and shipping
+  one without the other is the trap — precision was measured from the start
+  while RECALL was not, and a route that silently stops matching turns a
+  measured routed arm into an unrouted control that reports as noise. Both
+  corpora are committed (`fixtures:` in the YAML, exercised by
+  `unittests_routes.py`); every widening of the ask extractor owes a new hard
+  negative that FIRES it, and a deliberate non-match belongs in `unmatched`
+  with its reason rather than being tolerated silently. Required-stage reach
+  is run METADATA computed from the finished ledger's ops
+  (`required_stage_reach`, surfaced as `strategy_route_stages`) — never a
+  gate: refusing a designation because a required stage went unreached would
+  make a heuristic over instruction TEXT into authority over the ledger.
+- The **stop-reason nudge** (`engine/stop_nudge.py`) is the delivered route's
+  second and last moment of contact: when a run calls `set_open`, its stated
+  reason is matched lexically against the stages of the routes THAT RUN was
+  delivered, and on a hit the tool reply carries one advisory note quoting the
+  addressing stage verbatim (through `strategy_routes.stage_line`, so the quote
+  cannot drift from the block the run was given). Three live runs stopped at
+  6–8 green calls claiming no elimination move existed while the delivered
+  `isolate-assignments` stage refuted exactly that in the same prompt — a
+  premature open is an ATTENTION failure, not an information failure, so the
+  note is aimed at the one sentence where the model's attention is provably on
+  the blocker. **STEERING, NEVER AUTHORITY, and the ordering is what enforces
+  it**: the open outcome is committed by the ordinary path BEFORE the note is
+  composed, at most one note is issued per run, a second `set_open` is accepted
+  as a confirmation, and `set_result` superseding an earlier `set_open` is
+  behaviour this engine already had and tested. Nothing enters the ledger, the
+  oracle or replay; what fired is run metadata (`stop_nudge`) beside
+  `strategy_routes`. LANDMINE, measured and counter-intuitive: **the TEXT does
+  not separate the classes.** The two highest-scoring stop reasons on record
+  are both cases that must not be nudged — an honest open that recites the
+  route, and a FORCED open by a run that reached the correct answer and had
+  two tactics refuse it — and both outscore every real positive, so any
+  threshold admitting the positives admits them. What separates the forced
+  ones is the REFUSAL WITNESS: a refused move or refused `set_result` with no recorded step after
+  it. Positional on purpose — one recorded premature open had four refusals it
+  recovered from, with eleven green calls after the last, so "any refusal in
+  the run" would be the wrong rule. Three further guards, each with its own
+  hard negative in `unittests_nudge.py`: a stage the run already REACHED is
+  never quoted (its hard negative is a reason that RECITES the route, which
+  scores higher than two of the three positives), a CONTROL stage is never
+  quoted (`designate` would steer a model that just declined to designate
+  toward `set_result` — the one direction that could manufacture a wrong
+  answer), and a stage whose tactics record no ledger step is never quoted
+  (reach is then undecidable, which is what recitation exploits). The corpus is
+  the deliverable: verbatim recorded reasons plus authored negatives, each with
+  its `why`, and the verdict is identical for any threshold in 3.0–6.5 —
+  a round that finds itself tuning that number is being told the corpus
+  changed.
+- The **context-preparation stage** (`engine/context_prewarm.py`) runs one
+  model call — same backend, same model — before the executor on agent cells
+  (`do!` and committed agent commands; plain math cells never reach it). It
+  reads the resolved instruction plus a mechanically rendered library
+  manifest and returns a SELECTION: up to three skills to preload and one
+  route record id. Four properties are load-bearing and each is asserted in
+  `unittests_prewarm.py`, not merely intended:
+  **CHOOSE, DON'T WRITE, enforced by the parser** — the reply is matched
+  against the closed sets of known skill names and record ids and everything
+  else in it is discarded, so no text the prewarm model authors can reach the
+  executor's instructions; the stage reads the user's cell, so its reply is
+  untrusted input.
+  **It ADDS, never removes** — route delivery is the UNION of the lexical
+  match and the selection, so a record the deterministic matcher fired on is
+  delivered even when the prewarmer says `none`. The lexical extractor and
+  its corpora stay the offline floor and the regression harness.
+  **It fails open** — error, timeout, unusable backend or unreadable reply
+  all leave the run exactly as it is with the stage off, with the reason in
+  run metadata. `TOYMATH_PREWARM=off` disables it, and with it off the
+  executor's initial instructions are byte-identical to the pre-stage ones.
+  **Steering, never authority** — the selection is run metadata
+  (`context_prewarm` in the result, alongside `strategy_routes`), never
+  ledger content, never a stored or hashed string, and it gates nothing.
+  LANDMINE: the stage's own timeout must NOT be expressed on the run's
+  cancellation token. `wait_interruptibly` enforces a wall-clock budget by
+  CANCELLING the token it is handed, so a slow preparation call would arrive
+  at the executor as an already-cancelled run — the cell dying of the very
+  timeout meant to keep it alive. It waits on a child token instead: the
+  run's Stop propagates in, its own budget stop stays in. A second one-gate
+  rule: `enabled()` is read only at the run entry point, because two gates on
+  one switch is how an explicit `prewarm=True` gets silently vetoed by an
+  environment variable. The prewarm is NOT a tool and must never appear in
+  the model-visible tool list; its request carries an empty dispatcher, which
+  is also why both backends serve it with no new entry point.
+  Preloaded bodies render through `tactic_skills.render` — the same source
+  `load_skill` uses, so preload and in-run load cannot drift — and a preloaded
+  subject is added to `session.loaded_skills` or the registry would refuse its
+  tactics. Over-budget skills are dropped WHOLE and reported; measured
+  2026-08-16, `integration` renders at 14281 characters and `equations` at
+  10272, so a preload budget must be sized against the library's real units.
 - Core code is fair game: when a fix belongs in the parser grammar, lexer,
   writer, comparer, or replicator, make it there rather than layering
   workarounds. After grammar changes: regenerate the tables, check
@@ -139,6 +233,12 @@ input of a non-inline derivation command (`solve! {expand! ...}=...`). The
 resolver checks the assembled glue before the outer agent runs. `derivation`
 is output-only and never spliceable; command types do not create new
 mathematical judgment semantics.
+
+Every committed agent-run notebook command also passes its resolved typed
+input as `chain_goal`; bare free-form `do!` does not. Both a designated result
+and the last-step fallback must trace through an unbroken checked chain to that
+goal. Keep this enforcement in `run_instruction`/its finalizer so the
+`exec_do` and `exec_composite` paths cannot drift apart.
 
 ## Extending the Verified Tactic Layer
 
@@ -193,6 +293,8 @@ pytest engine/unittests_primitives.py               # verified-derivation primit
 pytest engine/unittests_do.py                       # do! endpoint (offline scripted agent)
 pytest engine/unittests_tactics.py                  # registry/CLI/skill-gating surface
 pytest engine/unittests_routes.py                   # strategy route records
+pytest engine/unittests_nudge.py                    # stop-reason nudge
+pytest engine/unittests_prewarm.py                  # context-preparation stage
 pytest engine/unittests_cell_input.py               # cell readings and rendered input
 TOYMATH_LIVE_TESTS=1 pytest engine/unittests_do.py  # + live OpenRouter test
 ```
@@ -338,6 +440,26 @@ if isinstance(n, IntegerValue): ...
   and `equal_exprs` equates the spellings, so composite glue, chain linkage,
   the FTC door's re-differentiation, and replay of older ledgers are all
   unaffected (each measured, not inherited).
+- LANDMINE: `diff` is the ONE binder-valued tactic whose `EXPR` argument is
+  the OPERAND — every `limit_*`, `sum_*` and `integrate_*` takes the binder
+  expression itself. So a model following `diff`'s rendered signature on a
+  `\frac{d}{dx} X` ask calls it on `X`, and until gen 101 that correct
+  invocation could never be DESIGNATED: goal closure is expression-shaped,
+  and `d/dx X` restates `X` in no expression sense (`covers_goal` measured
+  False for every spelling of the live cells; a run was refused five times
+  with its answer sitting verified in the ledger). What closes such a goal
+  is a STEP, so the rule is OP-AWARE and lives in
+  `expr_commands._differentiate_establishes`, reached only from
+  `_chains_to_goal`. Do NOT express it by widening `covers_goal` or
+  `ledger._chain_links`: those are op-blind and feed `record_selection`,
+  provenance validation and branch topology, so a body↔`d/dx` "link" there
+  would change the ledger's chaining convention everywhere. And do NOT
+  reach for bracket-peeling for the `\left(...\right)` spelling — the
+  `\cos(x) y` capture landmine below forbids it and it is unnecessary:
+  `derivative_operator_parts` peels its own operand. That reader now has
+  THREE consumers (tactic, diff! inference, goal closure incl. the premise
+  line) and they must stay one function, or the checked step and the
+  closure claim could read the ask differently.
 - LANDMINE: function application is a READING CONVENTION over a flat P_LIST,
   not a DAG node, so an argument's grouping is the ONLY thing separating
   `\cos(x) y` from `\cos x y` (which evaluate to 0.449 and 0.990 at x=0.3,

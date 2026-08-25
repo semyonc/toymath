@@ -26,12 +26,19 @@ from unittest import mock
 # exporter and an HTTP-mocked model transport.
 os.environ['TOYMATH_OBSERVABILITY'] = 'off'
 os.environ['OPENAI_AGENTS_DISABLE_TRACING'] = 'true'
+# The context-preparation stage is ON by default in production, and it makes
+# one model call of its own before the executor. A scripted turn list is a
+# transcript of the EXECUTOR, so leaving the stage on would feed each script's
+# first turn to the preparation call instead. Tests that exercise the stage
+# pass `prewarm=True` explicitly and script that turn themselves.
+os.environ['TOYMATH_PREWARM'] = 'off'
 
 import agent_config
 import agent_do
 import mathShell
 import observability
 import plot_sandbox
+import strategy_routes
 import tactic_registry
 from tactics import core as core_tactics
 from tactics import integration as integration_tactics
@@ -1219,6 +1226,46 @@ class TestScriptedAgent(unittest.TestCase):
         self.assertEqual([p['input'] for p in res['premises']],
                          ['A = \\frac{1}{2}'])
 
+    ISOLATION_TARGET = '2A x^2 + 2B x + 2C = 4x^2 + 10'
+
+    def _isolation_run(self, row):
+        """The shipped route's shape: match the system, isolate one unknown.
+
+        `expand` refuses a C_LIST and `apply` divides EVERY row by the same
+        thing, so isolating one unknown forces the agent to RETYPE a row the
+        previous step just produced and the oracle just checked.
+        """
+        script = [
+            [tool_call('load_skill', {'skill': 'equations'}, 'sk1')],
+            [tool_call('match_coefficients',
+                       {'expr': self.ISOLATION_TARGET, 'var': 'x'}, 'c1')],
+            [tool_call('apply', {'equation': row, 'op': '/', 'arg': '2'},
+                       'c2')],
+            [message('isolated')],
+        ]
+        res = run_instruction('solve for A', model=ScriptedModel(script))
+        self.assertTrue(res['ok'], res.get('error'))
+        return res
+
+    def test_a_retyped_system_row_is_labelled_not_counted(self):
+        # the run payload must carry the distinction, or the reader counts
+        # the engine's own bookkeeping as an assertion
+        res = self._isolation_run('2A = 4')
+        self.assertEqual(
+            [(p['input'], p.get('derived_from')) for p in res['premises']],
+            [('2A = 4', 's1')])
+
+    def test_a_fabricated_row_is_still_reported_as_stated(self):
+        # THE DISCRIMINATOR, same shape as above: a fabricated row records
+        # IDENTICALLY to a correct one - every step 'agree' - but is not a
+        # member of any checked result, so it must keep counting against the
+        # boundary. Over-discharging here would hide the one thing the
+        # premise boundary exists to expose.
+        res = self._isolation_run('2A = 5')
+        self.assertEqual(
+            [(p['input'], p.get('derived_from')) for p in res['premises']],
+            [('2A = 5', None)])
+
     def test_premises_are_scoped_to_the_run_not_the_shared_ledger(self):
         ledger = Ledger()
         run_instruction('expand it', ledger=ledger, model=ScriptedModel(
@@ -1245,9 +1292,11 @@ class TestScriptedAgent(unittest.TestCase):
         ]
         res = run_instruction('expand it', model=ScriptedModel(list(script)),
                               chain_goal='(x+1)^2')
-        # the designation was refused: the run falls back to the honest
-        # last-transform record instead of a selection
-        self.assertEqual(res['final_provenance']['method'], 'last-step')
+        # The designation was refused, and the same disconnected value may
+        # not re-enter as the undesignated last-step fallback.
+        self.assertIsNone(res['final_result'])
+        self.assertEqual(res['final_provenance']['method'],
+                         'last-step-disconnected')
         # control 1: the same selection with a matching goal is admitted
         res = run_instruction('expand it', model=ScriptedModel(list(script)),
                               chain_goal='(y+1)^2')
@@ -1256,6 +1305,17 @@ class TestScriptedAgent(unittest.TestCase):
         # control 2: plain do! runs carry no chain goal and stay permissive
         res = run_instruction('expand it', model=ScriptedModel(list(script)))
         self.assertNotEqual(res['final_provenance']['method'], 'last-step')
+
+    def test_connected_last_step_fallback_still_closes_a_command_goal(self):
+        res = run_instruction(
+            'expand it',
+            model=ScriptedModel([
+                [tool_call('expand', {'expr': '(x+1)^2'}, 'c1')],
+                [message('done')],
+            ]),
+            chain_goal='(x+1)^2')
+        self.assertEqual(res['final_result'], 'x^{2}+2x+1')
+        self.assertEqual(res['final_provenance']['method'], 'last-step')
 
     def test_set_open_suppresses_last_step_fallback(self):
         # the conv! pseudo-answer: a run that certified nothing used to
@@ -1302,6 +1362,427 @@ class TestScriptedAgent(unittest.TestCase):
         self.assertIn('left unresolved; outcome recorded open', md)
         self.assertNotIn('awaiting a continuing step', md)
         self.assertEqual(ledger.replay()['status'], 'verified')
+
+    # ---- a bare cell's implicit goal, consulted by the FALLBACK only ----
+
+    #: the live shape: two by-parts splits, a rewrite, a table hit, and the
+    #: model's own differentiate self-check LAST. `load_skill` first, or
+    #: `require_loaded` refuses every tactic and the run records no step at
+    #: all - a different signature that proves nothing about this guard.
+    BY_PARTS_SELF_CHECK = [
+        [tool_call('load_skill', {'skill': 'integration'}, 'c0')],
+        [tool_call('integrate_by_parts',
+                   {'expr': r'\int x^2 e^x dx', 'var': 'x', 'u': 'x^2',
+                    'dv': 'e^x'}, 'c1')],
+        [tool_call('integrate_by_parts',
+                   {'expr': r'\int e^{x} 2x \, d x', 'var': 'x', 'u': '2x',
+                    'dv': 'e^x'}, 'c2')],
+        [tool_call('integrate_rewrite',
+                   {'expr': r'\int e^{x} 2 \, d x', 'var': 'x',
+                    'new_integrand': '2e^x'}, 'c3')],
+        [tool_call('integrate_table',
+                   {'expr': r'\int 2e^x \, d x', 'var': 'x'}, 'c4')],
+        [tool_call('load_skill', {'skill': 'differentiation'}, 'c5')],
+        [tool_call('diff', {'expr': r'x^2 e^{x} - 2x e^{x} + 2e^{x}',
+                            'var': 'x'}, 'c6')],
+        [message('Checked it by differentiating the antiderivative back.')],
+    ]
+
+    def _bare(self, instruction, script, **kw):
+        ledger = Ledger()
+        res = run_instruction(instruction, ledger=ledger,
+                              model=ScriptedModel([list(t) for t in script]),
+                              **kw)
+        self.assertTrue(res['ok'], res.get('error'))
+        self.assertEqual(ledger.replay()['status'], 'verified')
+        return res
+
+    def test_bare_run_fallback_refuses_the_self_check_as_the_answer(self):
+        # THE DEFECT (live n=2, offline reproduction): the model verifies its
+        # own antiderivative by differentiating it, that self-check is the
+        # last transforming step, and the fallback handed the cell
+        # `x^{2}{e}^x` - the INTEGRAND - as the value of the integral,
+        # labelled `status: verified, method: last-step`, replay verified.
+        # The question returned as its own answer. It comes out of GOOD
+        # practice, so it is likelier than the shape this item opened with.
+        res = self._bare(r'compute \int x^2 e^x dx', self.BY_PARTS_SELF_CHECK)
+        self.assertEqual([s['op'] for s in res['steps']],
+                         ['integrate_by_parts', 'integrate_by_parts',
+                          'integrate_rewrite', 'integrate_table',
+                          'differentiate'])
+        self.assertIsNone(res['final_result'])
+        prov = res['final_provenance']
+        # the SAME outcome shape a committed command already produces - no
+        # new category - with the compared expression named
+        self.assertEqual(prov['method'], 'last-step-disconnected')
+        self.assertEqual(prov['status'], 'unverified')
+        self.assertEqual(prov['step'], 's5')
+        self.assertEqual(prov['implicit_goal'], r'\int x^{2}e^xdx')
+        # the checked work is still there; only the designation is gone
+        self.assertEqual(res['steps'][-1]['result'], 'x^{2}{e}^x')
+
+    def test_bare_fallback_still_fires_when_the_last_step_chains(self):
+        # CONTROL: the run ends on a transformed form of the cell's own
+        # formula, so the fallback designates exactly as it did before.
+        res = self._bare('expand (x+1)^2', [
+            [tool_call('expand', {'expr': '(x+1)^2'}, 'c1')],
+            [message('done')]])
+        self.assertEqual(res['final_result'], 'x^{2}+2x+1')
+        self.assertEqual(res['final_provenance'], {
+            'status': 'verified', 'source': 'ledger',
+            'step': 's1', 'method': 'last-step'})
+
+    def test_zero_and_multi_formula_bare_cells_keep_todays_behaviour(self):
+        # Precision over recall: no implicit goal is read out of a cell that
+        # names no formula, or several, so those cells are exactly as
+        # permissive as they were.
+        for instruction in ('explore this',
+                            'relate (x+1)^2 and (y+1)^2',
+                            'draw an example of the commutative diagram'):
+            res = self._bare(instruction, [
+                [tool_call('expand', {'expr': '(x+1)^2'}, 'c1')],
+                [message('done')]])
+            self.assertEqual(res['final_result'], 'x^{2}+2x+1', instruction)
+            self.assertEqual(res['final_provenance']['method'], 'last-step',
+                             instruction)
+
+    def test_an_uncorroborated_implicit_goal_guards_nothing(self):
+        # The extractor GUESSES fragment boundaries, so a wrong guess must
+        # cost nothing. Measured on this repository's own notebooks: an
+        # unreadable `aligned` block yields the stray side condition
+        # `n \gt 1` as the cell's only formula. No step of the run chains to
+        # it, so there is no evidence it is the ask - and the fallback is
+        # left alone rather than refused over a boundary error.
+        res = self._bare('expand (y+1)^2', [
+            [tool_call('expand', {'expr': '(x+1)^2'}, 'c1')],
+            [message('done')]])
+        self.assertEqual(res['final_result'], 'x^{2}+2x+1')
+        self.assertEqual(res['final_provenance']['method'], 'last-step')
+
+    def test_explicit_set_result_on_a_bare_run_stays_unguarded(self):
+        # The guard is scoped to the harness's GUESS. An explicit set_result
+        # is the model affirmatively designating during free-form
+        # exploration, which bare do! exists to allow.
+        res = self._bare(
+            r'compute \int x^2 e^x dx',
+            self.BY_PARTS_SELF_CHECK[:-1]
+            + [[tool_call('set_result', {'expr': 'x^{2}{e}^x'}, 'c7')],
+               [message('designated')]])
+        self.assertEqual(res['final_result'], 'x^{2}{e}^x')
+        self.assertEqual(res['final_provenance']['status'], 'verified')
+
+    def test_a_concluded_claim_endpoint_is_admitted_off_the_goal_chain(self):
+        # PINNING TEST for the hazard this guard had to route around:
+        # `_reaches_chain_goal` carries TWO short-circuits that look like one
+        # - `chain_goal is None`, and a concluded claim supplying its own
+        # closure evidence. The claim leg is live only here, at set_result
+        # admission in prove! mode with a chain_goal also set, and is
+        # structurally dead at the fallback (that provenance is built with
+        # `source: 'ledger'`). A bare-run guard written INTO that predicate
+        # would move this leg too. The endpoint below does not chain to the
+        # chain_goal and must still be admitted.
+        goal = r'\lim_{n \to \infty} \frac{n}{2^n} = 0'
+        start = r'\lim_{n \to \infty} \frac{n}{2^n}'
+        transformed = (r'\lim_{n \to \infty} \frac{1}'
+                       r'{({2}^n) \ln\left (2 \right )}')
+        ledger = Ledger()
+        res = run_instruction(
+            'prove the limit', ledger=ledger, proof_goal=goal,
+            chain_goal='(x+1)^2',          # deliberately unrelated
+            model=ScriptedModel([
+                [tool_call('load_skill', {'skill': 'limits'}, 'sk1')],
+                [tool_call('limit_lhopital', {'expr': start}, 'c1')],
+                [tool_call('limit_table', {'expr': transformed}, 'c2')],
+                [tool_call('conclude', {'claim_id': 'c1',
+                                        'step_ids': ['s1', 's2']}, 'c3')],
+                [tool_call('set_result', {'expr': goal}, 'c4')],
+                [message("Mechanically checked via l'Hopital.")],
+            ]))
+        self.assertTrue(res['ok'], res.get('error'))
+        # admitted on the claim's own closure evidence, and the endpoint it
+        # designates is the concluded value
+        self.assertEqual(res['final_provenance']['source'], 'claim')
+        self.assertEqual(res['final_result'], '0')
+        self.assertEqual(ledger.replay()['status'], 'verified')
+        # the pinning itself: that endpoint genuinely does NOT chain to the
+        # chain_goal, so it is the claim short-circuit - and nothing else -
+        # that admitted it
+        from expr_commands import _chains_to_goal
+        self.assertFalse(_chains_to_goal(
+            res['steps'], res['final_provenance'].get('step'), '(x+1)^2'))
+
+    # ---- closing an indefinite by-parts chain end to end ----
+
+    #: the same live run as BY_PARTS_SELF_CHECK up to the table hit, then
+    #: the two folds it had no tactic for, innermost first: s5 closes the
+    #: inner split from the table value, s6 closes the outer split from s5.
+    BY_PARTS_CLOSED = BY_PARTS_SELF_CHECK[:5] + [
+        [tool_call('integrate_by_parts_close',
+                   {'by_parts_step': 's2', 'remaining_step': 's4'}, 'c5')],
+        [tool_call('integrate_by_parts_close',
+                   {'by_parts_step': 's1', 'remaining_step': 's5'}, 'c6')],
+        [tool_call('set_result',
+                   {'expr': 'x^2 e^x - 2x e^x + 2 e^x + C'}, 'c7')],
+        [message('The by-parts chain closes.')],
+    ]
+
+    def _closes(self, res):
+        self.assertEqual([s['op'] for s in res['steps']],
+                         ['integrate_by_parts', 'integrate_by_parts',
+                          'integrate_rewrite', 'integrate_table',
+                          'integrate_by_parts_close',
+                          'integrate_by_parts_close'])
+        self.assertEqual(res['final_result'],
+                         'x^2 e^x - 2x e^x + 2 e^x + C')
+        self.assertEqual(res['final_provenance']['status'], 'verified')
+        self.assertEqual(res['final_provenance']['source'], 'ledger')
+        self.assertEqual(res['final_provenance']['step'], 's6')
+
+    def test_a_bare_by_parts_chain_now_closes(self):
+        # THE DEFECT THIS TACTIC FIXES: every step of this run verified
+        # before, but the assembled antiderivative was no step's result, so
+        # `set_result` was refused - "value is not mechanically equivalent
+        # to any result in the shared ledger". The folds make it one.
+        res = self._bare(r'compute \int x^2 e^x dx', self.BY_PARTS_CLOSED)
+        self._closes(res)
+
+    def test_a_commanded_by_parts_chain_closes_through_its_goal(self):
+        # the int! path: the same chain must also close the resolved
+        # chain_goal, which means the fold has to be ABOUT the original
+        # integral, not merely equal to its value.
+        ledger = Ledger()
+        res = run_instruction(
+            r'\int x^2 e^x dx', ledger=ledger,
+            model=ScriptedModel([list(t) for t in self.BY_PARTS_CLOSED]),
+            chain_goal=r'\int x^2 e^x dx')
+        self.assertTrue(res['ok'], res.get('error'))
+        self._closes(res)
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_the_fold_does_not_reconnect_a_trailing_self_check(self):
+        # NO INTERACTION with the bare-run guard: a model that folds and
+        # THEN differentiates its answer back still ends on a step whose
+        # result is the integrand, and that step must not be designated.
+        # The fold's own result is parenthesized and carries `+ C`, so it
+        # does not chain-link to the retyped self-check input.
+        res = self._bare(
+            r'compute \int x^2 e^x dx',
+            self.BY_PARTS_CLOSED[:-2] + [self.BY_PARTS_SELF_CHECK[5],
+                                         self.BY_PARTS_SELF_CHECK[6],
+                                         [message('checked it back')]])
+        self.assertEqual(res['steps'][-1]['op'], 'differentiate')
+        self.assertIsNone(res['final_result'])
+        self.assertEqual(res['final_provenance']['method'],
+                         'last-step-disconnected')
+
+    def test_the_fold_refuses_a_step_about_a_different_integral(self):
+        # PROVENANCE, not arithmetic: citing a step that evaluates some
+        # other integral is refused even though its value is well formed.
+        res = self._bare(r'compute \int x^2 e^x dx',
+                         self.BY_PARTS_CLOSED[:4] + [
+            [tool_call('integrate_table',
+                       {'expr': r'\int \sin x \, d x', 'var': 'x'}, 'cx')],
+            [tool_call('integrate_by_parts_close',
+                       {'by_parts_step': 's2',
+                        'remaining_step': 's5'}, 'c5')],
+            [message('done')]])
+        self.assertEqual([s['op'] for s in res['steps']][-1],
+                         'integrate_table')
+        self.assertNotIn('integrate_by_parts_close',
+                         [s['op'] for s in res['steps']])
+
+    # ---- a d/dx-spelled ask answered by the differentiate step ----
+
+    #: cell 7 of the user's int1.ipynb and the goal `int!` renders for it.
+    FTC_BODY = '\\int_{0}^{x^{2}}\\sqrt{1+t^{2}}\\,dt'
+    FTC_GOAL = '\\frac  {d} {dx}\\int_{0}^{x^{2}}\\sqrt{{1}+t^{2}}dt'
+    FTC_BRACKETED = ('\\frac{d}{dx}\\left(\\int_{0}^{x^{2}}'
+                     '\\sqrt{1+t^{2}}\\,dt\\right)')
+    FTC_VERBATIM = '\\frac{d}{dx}\\int_{0}^{x^{2}}\\sqrt{1+t^{2}}\\,dt'
+    FTC_VALUE = '2x \\sqrt{x^{4}+1}'
+
+    #: THE LIVE CELL-7 TRANSCRIPT (Codex, 2026-08-21): diff on the body
+    #: verifies, `set_result` is refused, the model expands and retries,
+    #: refused again, respells the ask with `\left(...\right)` and retries.
+    #: Every call is green; the run ended in prose with no result.
+    FTC_CELL7 = [
+        [tool_call('load_skill', {'skill': 'differentiation'}, 'c0')],
+        [tool_call('diff', {'expr': FTC_BODY, 'var': 'x'}, 'c1')],
+        [tool_call('set_result', {'expr': FTC_VALUE}, 'c2')],
+        [tool_call('expand', {'expr': FTC_VALUE}, 'c3')],
+        [tool_call('set_result', {'expr': FTC_VALUE}, 'c4')],
+        [tool_call('diff', {'expr': FTC_BRACKETED, 'var': 'x'}, 'c5')],
+        [tool_call('set_result', {'expr': FTC_VALUE}, 'c6')],
+        [message('The derivative is 2x sqrt(x^4+1).')],
+    ]
+
+    #: cell 8 of the same notebook, whose run stopped after four calls
+    FTC_CELL8 = [
+        [tool_call('load_skill', {'skill': 'differentiation'}, 'c0')],
+        [tool_call('diff', {'expr': '\\int_{\\sin x}^{\\cos x}'
+                                    '\\cos\\left(\\pi t^{2}\\right)\\,dt',
+                            'var': 'x'}, 'c1')],
+        [tool_call('set_result',
+                   {'expr': '-\\cos\\left(\\pi \\cos^{2}x\\right) \\sin x'
+                            '-\\cos\\left(\\pi \\sin^{2}x\\right) \\cos x'},
+                   'c2')],
+        [message('done')],
+    ]
+
+    def test_the_live_ftc_cell_now_designates_its_value(self):
+        # THE DEFECT (live n=2): `diff`'s rendered signature takes the
+        # OPERAND, so the model calls it on the integral - and until the
+        # closure vocabulary read the goal's own Leibniz convention, that
+        # correct invocation was refused FIVE times with "value is
+        # established but its step is not connected to the requested
+        # expression by a checked chain". The cell printed "int! produced
+        # no result" while its answer sat verified in the ledger.
+        ledger = Ledger()
+        res = run_instruction(
+            self.FTC_GOAL, ledger=ledger,
+            model=ScriptedModel([list(t) for t in self.FTC_CELL7]),
+            chain_goal=self.FTC_GOAL)
+        self.assertTrue(res['ok'], res.get('error'))
+        self.assertEqual(res['final_result'], self.FTC_VALUE)
+        self.assertEqual(res['final_provenance']['status'], 'verified')
+        # the run retried three times, so the accepted designation is the
+        # LAST one - the respelled `\left(...\right)` call, which the same
+        # entry closes because the reader peels its own operand
+        designated = {s['id']: s for s in res['steps']}[
+            res['final_provenance']['step']]
+        self.assertEqual(designated['op'], 'differentiate')
+        self.assertEqual(designated['input'], self.FTC_BRACKETED)
+        # the ledger is untouched by any of this: no new step, no new leg
+        self.assertEqual([s['op'] for s in res['steps']],
+                         ['differentiate', 'expand', 'differentiate'])
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_the_live_ftc_cell_eight_designates_from_the_body_call(self):
+        ledger = Ledger()
+        res = run_instruction(
+            '\\frac  {d} {dx}\\int_{\\sin x}^{\\cos x}'
+            '\\cos\\left ( \\pi t^{2} \\right )dt', ledger=ledger,
+            model=ScriptedModel([list(t) for t in self.FTC_CELL8]),
+            chain_goal='\\frac  {d} {dx}\\int_{\\sin x}^{\\cos x}'
+                       '\\cos\\left ( \\pi t^{2} \\right )dt')
+        self.assertTrue(res['ok'], res.get('error'))
+        self.assertEqual(res['final_provenance']['status'], 'verified')
+        self.assertEqual(res['final_provenance']['step'], 's1')
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_the_verbatim_ftc_spelling_is_unchanged(self):
+        # the control: this spelling closed through `same_expression`
+        # before the entry existed, and both committed baseline greens
+        # used it. Nothing about it may move.
+        ledger = Ledger()
+        res = run_instruction(
+            self.FTC_GOAL, ledger=ledger,
+            model=ScriptedModel([
+                [tool_call('load_skill', {'skill': 'differentiation'}, 'c0')],
+                [tool_call('diff', {'expr': self.FTC_VERBATIM,
+                                    'var': 'x'}, 'c1')],
+                [tool_call('set_result', {'expr': self.FTC_VALUE}, 'c2')],
+                [message('done')]]),
+            chain_goal=self.FTC_GOAL)
+        self.assertEqual(res['final_result'], self.FTC_VALUE)
+        self.assertEqual(res['final_provenance']['step'], 's1')
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_the_differentiated_body_is_not_a_stated_premise(self):
+        # the presentation consequence of designating a body-rooted chain:
+        # the body is the step's input and no step produced it, so without
+        # the goal's reader the cell reports its own subject as a given.
+        res = run_instruction(
+            self.FTC_GOAL, ledger=Ledger(),
+            model=ScriptedModel([
+                [tool_call('load_skill', {'skill': 'differentiation'}, 'c0')],
+                [tool_call('diff', {'expr': self.FTC_BODY, 'var': 'x'}, 'c1')],
+                [tool_call('set_result', {'expr': self.FTC_VALUE}, 'c2')],
+                [message('done')]]),
+            chain_goal=self.FTC_GOAL)
+        self.assertEqual(res['final_result'], self.FTC_VALUE)
+        self.assertEqual(res['premises'], [])
+
+    def test_a_value_about_another_integral_is_still_refused(self):
+        # the entry admits a derivative of the goal's OPERAND and nothing
+        # else: same shape, different upper bound, still disconnected.
+        res = run_instruction(
+            self.FTC_GOAL, ledger=Ledger(),
+            model=ScriptedModel([
+                [tool_call('load_skill', {'skill': 'differentiation'}, 'c0')],
+                [tool_call('diff', {'expr': '\\int_{0}^{x^{3}}'
+                                            '\\sqrt{1+t^{2}}\\,dt',
+                                    'var': 'x'}, 'c1')],
+                [tool_call('set_result',
+                           {'expr': '3x^{2} \\sqrt{x^{6}+1}'}, 'c2')],
+                [message('done')]]),
+            chain_goal=self.FTC_GOAL)
+        self.assertIsNone(res['final_result'])
+        self.assertEqual(res['final_provenance']['method'],
+                         'last-step-disconnected')
+
+    def test_an_abandoned_marker_does_not_leak_into_later_runs(self):
+        # live: one cell ended open with its branch marker still pending,
+        # and every later cell in the notebook was refused for not
+        # resuming a step it never saw. Markers are run-scoped: a new run
+        # starts unconstrained, may branch on its own steps, and the stale
+        # marker stays honestly unresolved instead of being presented as
+        # resumed by unrelated work.
+        ledger = Ledger()
+        first = run_instruction('explore', ledger=ledger,
+                                model=ScriptedModel([
+            [tool_call('expand', {'expr': '(x+1)^2'}, 'c1')],
+            [tool_call('comment', {'text': 'wrong route',
+                                   'from_step': 's1'}, 'c2')],
+            [tool_call('set_open', {
+                'reason': 'the resume needs a tactic this run lacks'},
+                'c3')],
+            [message('open')],
+        ]))
+        self.assertEqual(first['branch_topology']['unresolved_markers'],
+                         ['s2'])
+        second = run_instruction('factor another', ledger=ledger,
+                                 model=ScriptedModel([
+            [tool_call('expand', {'expr': '(y+1)^2'}, 'c4')],
+            [tool_call('comment', {'text': 'factor instead',
+                                   'from_step': 's3'}, 'c5')],
+            [tool_call('factor_quadratic', {'expr': 'y^{2}+2y+1',
+                                            'var': 'y'}, 'c6')],
+            [tool_call('set_result', {'expr': '(y+1)^{2}'}, 'c7')],
+            [message('done')],
+        ]))
+        self.assertTrue(second['ok'], second.get('error'))
+        self.assertEqual(second['final_result'], '(y+1)^{2}')
+        # the new run recorded its steps and its own (resumed) marker
+        self.assertEqual([(s['id'], s['op']) for s in second['steps']],
+                         [('s3', 'expand'), ('s4', 'branch'),
+                          ('s5', 'factor_quadratic')])
+        # the earlier run's marker is not presented as resumed by this run
+        stale = next(e for e in ledger.branch_edges()
+                     if e['marker'] == 's2')
+        self.assertIsNone(stale['to'])
+        resumed = next(e for e in ledger.branch_edges()
+                       if e['marker'] == 's4')
+        self.assertEqual(resumed['to'], 's5')
+        # admission still mirrors replay across the run boundary
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_a_run_with_no_recorded_result_states_no_premises(self):
+        # live: a run whose every tactic call was refused — and the
+        # committed figure-only cell — reported earlier cells' givens as
+        # its own stated premises. A run that recorded no result-bearing
+        # step stated nothing.
+        ledger = Ledger()
+        run_instruction('expand it', ledger=ledger, model=ScriptedModel([
+            [tool_call('expand', {'expr': '(x+1)^2'}, 'c1')],
+            [message('done')],
+        ]))
+        empty = run_instruction('just narrate', ledger=ledger,
+                                model=ScriptedModel([
+            [tool_call('comment', {'text': 'nothing to record'}, 'c2')],
+            [message('no derivation')],
+        ]))
+        self.assertEqual(empty['premises'], [])
 
     def test_branch_run_returns_spine_and_abandoned_path_summary(self):
         script = [
@@ -1681,6 +2162,357 @@ class TestScriptedAgent(unittest.TestCase):
             ledger=ledger)
         self.assertEqual(len(ledger.steps), 3)
         self.assertEqual(len(res['steps']), 1)  # only this run's slice
+
+
+class TestRunScopedAssumptions(unittest.TestCase):
+    """A cell reports the conditions IT recorded, not the notebook's.
+
+    THE DEFECT (user's examples/int1.ipynb cell [10]): a bare `do!` that
+    stopped open after one assumption-free `limit_evaluate` step rendered
+    SIXTEEN conditions - every one recorded by cells 1-9 of the same shared
+    ledger - directly above its own "outcome: open, no certified result"
+    banner. Presentation only (nothing false is displayed), and the fourth
+    sighting of one rule: ledger state read at finalization must be scoped
+    to the reading run.
+    """
+
+    def setUp(self):
+        # ONE shared notebook ledger, seeded by an earlier cell exactly as a
+        # notebook seeds it: an off-spine `(a+b) \ne 0` and an on-spine
+        # `y \ne 0`, neither belonging to any run below.
+        self.ledger = Ledger()
+        seeded = self._run('solve for z', [
+            [tool_call('apply', {'equation': '(a+b)x=1', 'op': '/',
+                                 'arg': '(a+b)'}, 'c1')],
+            [tool_call('apply', {'equation': 'yz=2', 'op': '/',
+                                 'arg': 'y'}, 'c2')],
+            [tool_call('set_result', {'expr': 'z=\\frac{2}{y}'}, 'c3')],
+            [message('done')],
+        ])
+        # the CONTROL, and the behaviour that must not move: a designated
+        # run is spine-scoped, so its own abandoned branch's condition is
+        # already excluded while the session ledger carries both
+        self.assertEqual(self._texts(seeded), ['y \\ne 0'])
+        self.assertEqual(len(self.ledger.assumptions), 2)
+
+    def _run(self, instruction, script, **kw):
+        return run_instruction(
+            instruction, ledger=self.ledger, prewarm=False,
+            model=ScriptedModel([list(t) for t in script]), **kw)
+
+    @staticmethod
+    def _texts(res):
+        return [a['text'] for a in res['assumptions']]
+
+    def test_open_run_with_an_assumption_free_step_states_none(self):
+        # the reported cell [10] shape: one checked step that assumes
+        # nothing of its own, then an honest set_open
+        res = self._run(
+            'eval \\lim _{x \\rightarrow 0} x \\int_x^1 \\frac{\\cos t}'
+            '{t^2} d t', [
+                [tool_call('load_skill', {'skill': 'limits'}, 'c1')],
+                [tool_call('limit_evaluate', {
+                    'expr': '\\lim_{x \\to 0^{+}} x \\int_x^1 '
+                            '\\frac{\\cos t}{t^2}\\,dt',
+                    'value': '1'}, 'c2')],
+                [tool_call('set_open', {
+                    'reason': 'the two-sided limit is undefined; only the '
+                              'right-hand limit was certified'}, 'c3')],
+                [message('open')],
+            ])
+        self.assertEqual([s['op'] for s in res['steps']], ['limit_evaluate'])
+        self.assertEqual(res['final_provenance']['source'], 'open')
+        self.assertEqual(res['branch_topology']['spine'], [])
+        self.assertEqual(res['assumptions'], [])
+        # the session's own conditions are untouched - only the CELL's
+        # report is scoped
+        self.assertEqual(len(self.ledger.assumptions), 2)
+
+    def test_open_run_states_the_condition_it_recorded_and_no_other(self):
+        res = self._run('divide then stop', [
+            [tool_call('apply', {'equation': 'yw=5', 'op': '/',
+                                 'arg': 'y'}, 'c1')],
+            [tool_call('set_open', {'reason': 'cannot finish'}, 'c2')],
+            [message('open')],
+        ])
+        # its OWN y != 0 survives; the foreign (a+b) != 0 does not. Both are
+        # in the shared ledger, so a whole-ledger read cannot tell them apart
+        self.assertEqual(self._texts(res), ['y \\ne 0'])
+
+    def test_open_run_with_no_steps_states_nothing(self):
+        res = self._run('nothing at all', [
+            [tool_call('set_open', {'reason': 'no route'}, 'c1')],
+            [message('open')],
+        ])
+        self.assertEqual(res['steps'], [])
+        self.assertEqual(res['assumptions'], [])
+
+    def test_a_designated_chain_across_cells_keeps_the_older_condition(self):
+        # THE DIRECTION THAT MUST NOT BE "FIXED": a chain legitimately spans
+        # runs. This cell's step continues the seeded cell's result, so the
+        # spine spans both cells and `y \ne 0` - recorded by the OTHER run -
+        # still conditions this answer. Scoping the spine branch to the run
+        # would understate what a certified result assumes, which is worse
+        # than the presentation bleed this class fixes.
+        res = self._run('expand it', [
+            [tool_call('expand', {'expr': 'z=\\frac{2}{y}'}, 'c1')],
+            [tool_call('set_result', {'expr': 'z = \\frac{2}{y}'}, 'c2')],
+            [message('done')],
+        ])
+        self.assertEqual(res['final_provenance']['status'], 'verified')
+        self.assertEqual(res['branch_topology']['spine'], ['s2', 's3'])
+        self.assertEqual([s['id'] for s in res['steps']], ['s3'])
+        self.assertEqual(self._texts(res), ['y \\ne 0'])
+
+    def test_disconnected_fallback_still_states_nothing(self):
+        # DELIBERATE ASYMMETRY, left alone by user direction: a run whose
+        # last step does not reach the goal is `unverified` and shows NO
+        # conditions even though it recorded one. Pinned so a later round
+        # does not quietly "fix" it into the run-scoped shape.
+        res = self._run('solve it', [
+            [tool_call('apply', {'equation': 'wv=3', 'op': '/',
+                                 'arg': 'w'}, 'c1')],
+            [message('done')],
+        ], chain_goal='x^2-1=0')
+        prov = res['final_provenance']
+        self.assertEqual(prov['status'], 'unverified')
+        self.assertEqual(prov['method'], 'last-step-disconnected')
+        self.assertEqual([a['text'] for a in res['steps'][0]['assumptions']],
+                         ['w \\ne 0'])
+        self.assertEqual(res['assumptions'], [])
+
+    def test_an_open_run_does_not_relist_discharged_case_hypotheses(self):
+        # THE LANDMINE: a raw union of the run's step assumptions would ship
+        # `x > 0` AND `x < 0` as joint conditions after the assembly
+        # discharged them. The scoped list goes through the same
+        # `_chain_assumptions` the spine uses, so the discharge is preserved
+        # for an open run too.
+        inequality = '\\frac{1}{x} \\lt 2'
+        script = [[tool_call('load_skill', {'skill': 'equations'}, 'c0')]]
+        for i, (hypothesis, cleared, halved) in enumerate((
+                ('x \\gt 0', '1 \\lt 2x',
+                 '\\frac{1}{2} \\lt \\frac{2x}{2}'),
+                ('x \\lt 0', '1 \\gt 2x',
+                 '\\frac{1}{2} \\gt \\frac{2x}{2}'))):
+            applied = ('\\frac {1} {x} \\cdot \\left(x\\right) '
+                       + ('\\lt' if i == 0 else '\\gt')
+                       + ' 2 \\cdot \\left(x\\right)')
+            script += [
+                [tool_call('apply', {'equation': inequality, 'op': '*',
+                                     'arg': 'x',
+                                     'assuming': hypothesis}, f'a{i}')],
+                [tool_call('expand', {'expr': applied}, f'b{i}')],
+                [tool_call('apply', {'equation': cleared, 'op': '/',
+                                     'arg': '2'}, f'c{i}')],
+                [tool_call('expand', {'expr': halved}, f'd{i}')],
+            ]
+        script += [
+            [tool_call('cases_assemble', {
+                'target': inequality,
+                'union': 'x \\gt \\frac{1}{2} \\lor x \\lt 0',
+                'case_steps': ['s6', 's10']}, 'ca')],
+            [tool_call('set_open', {
+                'reason': 'the union is assembled but not simplified'}, 'so')],
+            [message('open')],
+        ]
+        res = self._run('solve the inequality by cases', script)
+        self.assertEqual(res['steps'][-1]['op'], 'cases_assemble')
+        self.assertEqual(res['final_provenance']['source'], 'open')
+        # both hypotheses really were recorded on this run's own steps
+        recorded = sorted({a['text'] for s in res['steps']
+                           for a in s.get('assumptions', [])})
+        self.assertEqual(recorded, ['x \\gt 0', 'x \\lt 0'])
+        self.assertEqual(res['assumptions'], [])
+        self.assertEqual(self.ledger.replay()['status'], 'verified')
+
+
+#: a committed positive fixture of the reduction record: the lexical matcher
+#: fires on it, so a run of it is handed the route in its initial
+#: instructions - which is the only thing the nudge may quote from.
+ROUTED_INSTRUCTION = (
+    r'prove \int \frac{dx}{(1+x^2)^n} = \frac{A x}{(1+x^2)^{n-1}} + '
+    r'B \int \frac{dx}{(1+x^2)^{n-1}} + C \int \frac{dx}{(1+x^2)^{n-2}} '
+    r'for n > 2. Find A, B and C')
+
+#: verbatim from a recorded live run that stopped after 8 green calls with
+#: the refuting route stage in its own prompt
+PREMATURE_REASON = (
+    'The derivative and coefficient system were checked, but the available '
+    'tactics lack a certified row-extraction/elimination move to isolate '
+    '$A$, $B$, and $C$ from the coupled system.')
+
+
+class TestStopReasonNudge(unittest.TestCase):
+    """One advisory reply when a stop reason names a blocker the delivered
+    route already answers.
+
+    The whole surface is a tool RESULT: the open outcome is recorded first,
+    by the ordinary path, and nothing here may bar it. These tests pin that
+    boundary from both sides - a nudged run still ends open unless the model
+    itself designates, and a run an engine refusal stopped is never nudged
+    at all.
+    """
+
+    def _routed_session(self):
+        session = DoSession()
+        session.delivered_routes = strategy_routes.load()
+        return session, make_api(session)
+
+    def test_the_reply_quotes_the_delivered_stage_verbatim(self):
+        session, api = self._routed_session()
+        json.loads(api['rewrite_as']('(x+1)^2', 'x^2+2x+1'))
+        reply = json.loads(api['set_open'](PREMATURE_REASON))
+        self.assertTrue(reply['ok'])
+        self.assertEqual(reply['outcome'], 'open')
+        line = next(line for line
+                    in strategy_routes.render(session.delivered_routes)
+                    .splitlines() if '**isolate-assignments**' in line)
+        self.assertIn(line, reply['nudge'])
+        # the outcome is recorded whatever the nudge says
+        self.assertEqual(session.open_selection['id'], reply['selection'])
+        self.assertEqual(session.ledger.selections[-1]['provenance']['reason'],
+                         PREMATURE_REASON)
+
+    def test_confirming_the_stop_is_accepted_and_records_nothing_new(self):
+        session, api = self._routed_session()
+        json.loads(api['rewrite_as']('(x+1)^2', 'x^2+2x+1'))
+        first = json.loads(api['set_open'](PREMATURE_REASON))
+        self.assertIn('nudge', first)
+        again = json.loads(api['set_open'](
+            'Confirmed: the isolation stage does not apply here.'))
+        self.assertTrue(again['ok'])
+        self.assertTrue(again['confirmed'])
+        self.assertNotIn('nudge', again)        # exactly one per run
+        self.assertEqual(again['selection'], first['selection'])
+        self.assertEqual([s['id'] for s in session.ledger.selections], ['r1'])
+        self.assertEqual(session.nudge_metadata()['response'], 'confirmed')
+        self.assertEqual(session.ledger.replay()['status'], 'verified')
+
+    def test_an_unnudged_second_open_is_still_refused(self):
+        # the acceptance above is scoped to the question the nudge asked;
+        # with no nudge the long-standing refusal is unchanged
+        session = DoSession()
+        api = make_api(session)
+        json.loads(api['expand']('(x+1)^2'))
+        self.assertTrue(json.loads(api['set_open']('stalled'))['ok'])
+        again = json.loads(api['set_open']('still stalled'))
+        self.assertFalse(again['ok'])
+        self.assertIn('already recorded', again['error'])
+
+    def test_only_one_nudge_per_run(self):
+        session, _ = self._routed_session()
+        self.assertTrue(session.consider_stop_nudge(PREMATURE_REASON))
+        self.assertEqual(session.consider_stop_nudge(PREMATURE_REASON), '')
+        self.assertEqual(session.nudge_suppressed, 'already-nudged')
+
+    def test_a_premature_open_is_nudged_and_still_ends_open(self):
+        ledger = Ledger()
+        res = run_instruction(
+            ROUTED_INSTRUCTION, ledger=ledger, prewarm=False,
+            model=ScriptedModel([
+                [tool_call('rewrite_as', {'expr': '(x+1)^2',
+                                          'new_expr': 'x^2+2x+1'}, 'c1')],
+                [tool_call('set_open', {'reason': PREMATURE_REASON}, 'c2')],
+                [message('Left open.')]]))
+        self.assertTrue(res['strategy_routes'], 'the fixture must match')
+        nudge = res['stop_nudge']
+        self.assertTrue(nudge['fired'])
+        self.assertEqual(nudge['stage'], 'isolate-assignments')
+        self.assertEqual(nudge['route'],
+                         'indefinite-reduction-with-boundary-term')
+        self.assertIsNone(nudge['suppressed'])
+        self.assertEqual(nudge['response'], 'none')
+        # STEERING, NEVER AUTHORITY: the outcome is exactly what it was
+        self.assertIsNone(res['final_result'])
+        self.assertEqual(res['final_provenance']['status'], 'open')
+        self.assertEqual(res['final_provenance']['reason'], PREMATURE_REASON)
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_a_nudged_run_that_continues_designates_normally(self):
+        ledger = Ledger()
+        res = run_instruction(
+            ROUTED_INSTRUCTION, ledger=ledger, prewarm=False,
+            model=ScriptedModel([
+                [tool_call('rewrite_as', {'expr': '(x+1)^2',
+                                          'new_expr': 'x^2+2x+1'}, 'c1')],
+                [tool_call('set_open', {'reason': PREMATURE_REASON}, 'c2')],
+                [tool_call('expand', {'expr': '(y+1)^2'}, 'c3')],
+                [tool_call('set_result', {'expr': 'y^{2}+2y+1'}, 'c4')],
+                [message('Closed after all.')]]))
+        self.assertEqual(res['stop_nudge']['response'], 'designated')
+        self.assertEqual(res['final_result'], 'y^{2}+2y+1')
+        self.assertEqual(res['final_provenance']['status'], 'verified')
+        # the superseding path is the one this engine already had: the open
+        # selection stays recorded and the result selection follows it
+        self.assertEqual([s['id'] for s in ledger.selections], ['r1', 'r2'])
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_a_forced_open_is_never_nudged(self):
+        # an engine refusal stands between the work and the stop: pressing
+        # such a run to continue is pure harm, and the words of a forced
+        # reason are the words of a premature one
+        res = run_instruction(
+            ROUTED_INSTRUCTION, prewarm=False,
+            model=ScriptedModel([
+                [tool_call('rewrite_as', {'expr': '(x+1)^2',
+                                          'new_expr': 'x^2+2x+1'}, 'c1')],
+                [tool_call('expand', {'expr': 'x=1,y=2'}, 'c2')],
+                [tool_call('set_open', {'reason': PREMATURE_REASON}, 'c3')],
+                [message('Left open.')]]))
+        self.assertTrue(res['strategy_routes'])
+        self.assertFalse(res['stop_nudge']['fired'])
+        self.assertEqual(res['stop_nudge']['suppressed'],
+                         'refusal-in-the-way')
+
+    def test_a_refusal_the_run_recovered_from_is_not_in_the_way(self):
+        # measured on a real premature open: four refusals, all recovered
+        # from, eleven green calls after the last one
+        session, api = self._routed_session()
+        json.loads(api['expand']('x=1,y=2'))            # refused
+        self.assertTrue(session.refusal_in_the_way())
+        json.loads(api['rewrite_as']('(x+1)^2', 'x^2+2x+1'))
+        self.assertFalse(session.refusal_in_the_way())
+
+    def test_a_refused_designation_is_a_refusal_in_the_way(self):
+        session, api = self._routed_session()
+        json.loads(api['rewrite_as']('(x+1)^2', 'x^2+2x+1'))
+        refused = json.loads(api['set_result']('\\sin x + 42'))
+        self.assertFalse(refused['ok'])
+        self.assertTrue(session.refusal_in_the_way())
+        self.assertNotIn('nudge', json.loads(api['set_open'](
+            PREMATURE_REASON)))
+        self.assertEqual(session.nudge_suppressed, 'refusal-in-the-way')
+
+    def test_an_unrouted_run_is_never_nudged(self):
+        res = run_instruction(
+            'expand it', prewarm=False,
+            model=ScriptedModel([
+                [tool_call('expand', {'expr': '(x+1)^2'}, 'c1')],
+                [tool_call('set_open', {'reason': PREMATURE_REASON}, 'c2')],
+                [message('Left open.')]]))
+        self.assertEqual(res['strategy_routes'], [])
+        self.assertFalse(res['stop_nudge']['fired'])
+        self.assertEqual(res['stop_nudge']['suppressed'], 'no-route')
+
+    def test_a_run_that_never_stopped_open_reports_no_nudge(self):
+        res = run_instruction('solve', model=ScriptedModel(SOLVE_SCRIPT),
+                              prewarm=False)
+        self.assertEqual(res['stop_nudge'],
+                         {'fired': False, 'suppressed': None})
+
+    def test_a_reason_no_stage_answers_is_not_nudged(self):
+        res = run_instruction(
+            ROUTED_INSTRUCTION, prewarm=False,
+            model=ScriptedModel([
+                [tool_call('rewrite_as', {'expr': '(x+1)^2',
+                                          'new_expr': 'x^2+2x+1'}, 'c1')],
+                [tool_call('set_open', {'reason': (
+                    'The task asks for a numerical plot of the coefficients '
+                    'against $n$, and no figure backend is configured.')},
+                    'c2')],
+                [message('Left open.')]]))
+        self.assertFalse(res['stop_nudge']['fired'])
+        self.assertEqual(res['stop_nudge']['suppressed'], 'no-match')
 
 
 class TestCanonicalToolBindings(unittest.TestCase):
@@ -3852,6 +4684,113 @@ class TestRunCancellation(unittest.TestCase):
         return json.loads(request.dispatcher.dispatch(
             'run_tactic', {'tactic': 'expand', 'arguments': [expr]}))
 
+    def test_stop_after_a_nudge_still_ends_cleanly_with_its_reason(self):
+        # the nudge invites a decision the model may never get to make. The
+        # open outcome was committed under the session lock before the reply
+        # was written, so Stop can only end the run - never half-write it.
+        ledger = Ledger()
+        replies = []
+
+        def run(request, handle):
+            # `rewrite_as`, not `expand`: `expand` is one of the isolation
+            # stage's own tactics, so running it marks that stage reached
+            # and the nudge correctly has nothing to offer
+            request.dispatcher.dispatch(
+                'run_tactic', {'tactic': 'rewrite_as',
+                               'arguments': ['(x+1)^2', 'x^2+2x+1']})
+            replies.append(json.loads(request.dispatcher.dispatch(
+                'set_open', {'reason': PREMATURE_REASON})))
+            _thread.interrupt_main()
+            handle.stopped.wait(5)
+            return agent_base.AgentOutcome(final_text='never shown')
+
+        backend = self._backend(run)
+        with mock.patch.object(agent_do, 'resolve_backend',
+                               lambda **kwargs: backend):
+            try:
+                res = run_instruction(ROUTED_INSTRUCTION, ledger=ledger,
+                                      prewarm=False, grace_period=0.5)
+            except KeyboardInterrupt:  # pragma: no cover - bridge failure
+                self.fail('the interrupt escaped run_instruction')
+        self.assertIn('nudge', replies[0])
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['status'], 'interrupted')
+        self.assertIsNone(res['final_result'])
+        self.assertIsNone(res['partial_result'])
+        # the reason survives where it was recorded, and the metadata says
+        # what the nudge did before the cell died
+        self.assertEqual(ledger.selections[-1]['provenance']['reason'],
+                         PREMATURE_REASON)
+        self.assertTrue(res['stop_nudge']['fired'])
+        self.assertEqual(res['stop_nudge']['response'], 'none')
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def _seeded_ledger(self):
+        """A shared notebook ledger an earlier cell left `y \\ne 0` in."""
+        ledger = Ledger()
+        run_instruction('solve for z', ledger=ledger, prewarm=False,
+                        model=ScriptedModel([
+                            [tool_call('apply', {'equation': 'yz=2',
+                                                 'op': '/',
+                                                 'arg': 'y'}, 'c1')],
+                            [tool_call('set_result',
+                                       {'expr': 'z=\\frac{2}{y}'}, 'c2')],
+                            [message('done')]]))
+        self.assertEqual([a['text'] for a in ledger.assumptions],
+                         ['y \\ne 0'])
+        return ledger
+
+    def _divide(self, request, equation, arg):
+        return json.loads(request.dispatcher.dispatch(
+            'run_tactic', {'tactic': 'apply',
+                           'arguments': [equation, '/', arg]}))
+
+    def test_a_stopped_cell_states_the_conditions_it_recorded(self):
+        ledger = self._seeded_ledger()
+
+        def run(request, handle):
+            self._divide(request, 'wv=3', 'w')
+            _thread.interrupt_main()
+            handle.stopped.wait(5)
+            return agent_base.AgentOutcome(final_text='never shown')
+
+        backend = self._backend(run)
+        with mock.patch.object(agent_do, 'resolve_backend',
+                               lambda **kwargs: backend):
+            res = run_instruction('divide it', ledger=ledger,
+                                  grace_period=0.5)
+        self.assertEqual(res['status'], 'interrupted')
+        # its own condition, and only its own: the earlier cell's `y \ne 0`
+        # is in the same shared ledger and must not be re-attributed here
+        self.assertEqual([a['text'] for a in res['assumptions']],
+                         ['w \\ne 0'])
+        self.assertEqual(res['partial_provenance']['method'], 'last-step')
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_a_stopped_cell_with_no_steps_states_nothing(self):
+        # MEASURED, and a second leak of the same shape: with no step of its
+        # own this run has no provenance, so `presentation_topology` falls
+        # back to the SHARED ledger's last selection and hands it a spine
+        # belonging entirely to the earlier cell. The report is scoped by
+        # what THIS run put on that spine - nothing - not by the spine.
+        ledger = self._seeded_ledger()
+
+        def run(request, handle):
+            _thread.interrupt_main()
+            handle.stopped.wait(5)
+            return agent_base.AgentOutcome(final_text='never shown')
+
+        backend = self._backend(run)
+        with mock.patch.object(agent_do, 'resolve_backend',
+                               lambda **kwargs: backend):
+            res = run_instruction('do nothing', ledger=ledger,
+                                  grace_period=0.5)
+        self.assertEqual(res['status'], 'interrupted')
+        self.assertEqual(res['steps'], [])
+        self.assertEqual(res['branch_topology']['spine'], ['s1'])
+        self.assertEqual(res['assumptions'], [])
+        self.assertIsNone(res['partial_result'])
+
     def test_interrupted_run_keeps_its_steps_and_chains_nothing(self):
         ledger = Ledger()
 
@@ -4936,6 +5875,27 @@ class TestMathShellDo(unittest.TestCase):
         self.assertIn('2', self.shell.resolve_backrefs('[[2]]'))
         self.assertEqual(len(self.shell.ledger.steps), 2)
 
+    def test_refused_bare_fallback_names_the_outcome_in_the_cell(self):
+        # The guard must not fail silently: a cell that designates nothing
+        # has to SAY it designated nothing, and say what it compared
+        # against. Reuses the goal-disconnected rendering a committed
+        # command already produces rather than inventing an outcome.
+        with mock.patch.object(
+                openrouter_backend, 'build_model',
+                lambda model_name=None: ScriptedModel(
+                    [list(turn) for turn in
+                     TestScriptedAgent.BY_PARTS_SELF_CHECK])):
+            self.shell.exec(r'do! compute \int x^2 e^x dx', 4,
+                            add_to_history=True)
+        out = self._html()
+        self.assertIn('no goal-connected result', out)
+        self.assertIn('the expression this cell asked about', out)
+        # the checked steps are still shown - only the answer is withheld
+        self.assertIn('s5#', out)
+        # and nothing chainable was published for later cells
+        with self.assertRaises(ValueError):
+            self.shell.resolve_backrefs('[[4]]')
+
     def test_codex_plot_is_rendered_once_on_the_kernel_thread(self):
         import engine
 
@@ -5154,6 +6114,37 @@ class TestMathShellDo(unittest.TestCase):
         self.assertEqual(self.shell.ledger.replay()['status'], 'verified')
         chained = self.shell.resolve_backrefs('[[6]]')
         self.assertIn('\\ln', chained)
+
+    def test_composite_subrun_states_only_its_own_conditions(self):
+        # CONTROL (green before and after the run-scoping fix): the composite
+        # union is a verbatim per-sub-run copy, so it inherits whatever the
+        # sub-run reports. It was never exposed to the session-wide bleed
+        # either - a sub-run that ends open is refused before the union is
+        # reached, so only DESIGNATED sub-runs ever reach it. Pinned so the
+        # union is not later "helpfully" widened to the shared ledger.
+        scripts = [
+            [[tool_call('apply', {'equation': 'yz=2', 'op': '/',
+                                  'arg': 'y'}, 'c1')],
+             [tool_call('set_result', {'expr': 'z=\\frac{2}{y}'}, 'c2')],
+             [message('done')]],
+            [[tool_call('load_skill', {'skill': 'integration'}, 'k1')],
+             [tool_call('integrate_power_rule', {'expr': 'x^2',
+                                                 'var': 'x'}, 'c3')],
+             [tool_call('set_result',
+                        {'expr': '\\frac {1} {3}x^{3} + C'}, 'c4')],
+             [message('done')]],
+        ]
+        with mock.patch.object(openrouter_backend, 'build_model',
+                               lambda model_name=None: ScriptedModel(
+                                   scripts.pop(0))):
+            self.shell.exec('do! solve for z', 1, add_to_history=True)
+            self.assertIn('\\ne 0', self._html())
+            del self.displays[:]
+            self.shell.exec('{int! x^2}', 2, add_to_history=True)
+        html = self._html()
+        self.assertNotIn('do! error', html)
+        self.assertNotIn('\\ne 0', html)
+        self.assertEqual(self.shell.ledger.replay()['status'], 'verified')
 
     def test_do_missing_backref_fails_fast(self):
         called = []
@@ -5589,6 +6580,31 @@ class TestPromptCommandDispatch(unittest.TestCase):
             self.shell.exec('solve! 2x = 4', 1, add_to_history=True)
         self.assertIn('Solve', box['instruction'])
         self.assertIn('2x = 4', box['instruction'])
+        self.assertEqual(box['kwargs']['chain_goal'], '2x = 4')
+
+    def test_simplify_command_passes_requested_expression_as_chain_goal(self):
+        box, fake = self._capture_instruction()
+        with mock.patch.object(agent_do, 'run_instruction', fake):
+            self.shell.exec('simplify! (x+1)^2', 1, add_to_history=True)
+        self.assertEqual(box['kwargs']['chain_goal'], '(x+1)^2')
+
+    def test_disconnected_simplify_result_never_enters_cell_history(self):
+        # The committed-notebook failure shape: a saved command's agent
+        # checks a different expression, its designation is refused, then it
+        # stops.  The disconnected last step must not become the cell value.
+        script = [
+            [tool_call('expand', {'expr': '(y+1)^2'}, 'c1')],
+            [tool_call('set_result', {'expr': 'y^{2}+2y+1'}, 'c2')],
+            [message('done')],
+        ]
+        with mock.patch.object(openrouter_backend, 'build_model',
+                               lambda model_name=None: ScriptedModel(script)):
+            self.shell.exec('simplify! (x+1)^2', 17,
+                            add_to_history=True)
+        with self.assertRaisesRegex(ValueError, 'does not reference'):
+            self.shell.resolve_backrefs('[[17]]')
+        self.assertEqual(self.shell.ledger.selections, [])
+        self.assertIn('no goal-connected result', self._html())
 
     def test_prove_command_passes_raw_claim_to_harness(self):
         box, fake = self._capture_instruction()
@@ -5596,7 +6612,14 @@ class TestPromptCommandDispatch(unittest.TestCase):
         with mock.patch.object(agent_do, 'run_instruction', fake):
             self.shell.exec('prove! ' + claim, 1, add_to_history=True)
         self.assertEqual(box['kwargs']['proof_goal'], claim)
+        self.assertEqual(box['kwargs']['chain_goal'], claim)
         self.assertIn('Prove ' + claim, box['instruction'])
+
+    def test_plain_do_has_no_chain_goal(self):
+        box, fake = self._capture_instruction()
+        with mock.patch.object(agent_do, 'run_instruction', fake):
+            self.shell.exec('do! explore anything', 1, add_to_history=True)
+        self.assertIsNone(box['kwargs']['chain_goal'])
 
     def test_prove_command_resolves_backref_in_harness_claim(self):
         self.shell.exec('2 = 2', 1, add_to_history=True)
@@ -5613,6 +6636,7 @@ class TestPromptCommandDispatch(unittest.TestCase):
             self.shell.exec('solve! [[1]]', 2, add_to_history=True)
         self.assertIn('5', box['instruction'])
         self.assertNotIn('[[1]]', box['instruction'])
+        self.assertEqual(box['kwargs']['chain_goal'], '5')
 
     def test_plain_command_resolves_typed_inline_input_before_agent(self):
         box, fake = self._capture_instruction()
@@ -5734,7 +6758,7 @@ class TestPromptCommandDispatch(unittest.TestCase):
         with mock.patch.object(openrouter_backend, 'build_model',
                                lambda model_name=None: ScriptedModel(
                                    SOLVE_SCRIPT)):
-            self.shell.exec('solve! 2x + 3 = 7 for x', 2, add_to_history=True)
+            self.shell.exec('solve! 2x + 3 = 7', 2, add_to_history=True)
         self.assertEqual(len(self.shell.ledger.steps), 2)
         self.assertIn('2', self.shell.resolve_backrefs('[[2]]'))
 
