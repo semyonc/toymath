@@ -1121,12 +1121,19 @@ def _split_trailing_direction(sym, notation):
     """(replacement, direction) when the RIGHTMOST leaf of an approach
     expression carries the bare ``^+``/``^-`` marker that ordinary
     precedence bound to an inner factor — ``\\pi/2^-`` parses as
-    ``\\pi/(2^-)`` and ``\\frac{\\pi}{2}^-`` hangs the marker on the
-    denominator, so a top-level INDEX check alone reads them as
-    TWO-SIDED limits at a corrupted point whose ``-`` the oracle then
+    ``\\pi/(2^-)``, so a top-level INDEX check alone reads it as a
+    TWO-SIDED limit at a corrupted point whose ``-`` the oracle then
     samples as a free variable.  A bare sign is never legitimate
     arithmetic (the grammar keeps it only as a direction marker), so
-    stripping it structurally is sound; ``(sym, None)`` otherwise."""
+    stripping it structurally is sound; ``(sym, None)`` otherwise.
+
+    The FRAC branch below now serves only the EXPLICITLY braced
+    ``\\frac{\\pi}{2^-}``.  ``\\frac{\\pi}{2}^-`` used to reach it too,
+    because a trailing index bound to the denominator; a macro
+    application is a postfix base since the ``\\frac{3}{2}^2`` fix, so
+    that spelling is an ordinary top-level INDEX and ``_approach_point``
+    handles it directly.  Do not read this walk as evidence that the
+    denominator binding is still live."""
     f = notation.get(sym)
     if f is None:
         return sym, None
@@ -1143,7 +1150,8 @@ def _split_trailing_direction(sym, notation):
         inner, direction = _split_trailing_direction(f.args[1], notation)
         if direction is None:
             return sym, None
-        return notation.setf(f.sym, (f.args[0], inner)), direction
+        return (notation.setf(f.sym, (f.args[0], inner), **f.props),
+                direction)
     if f.sym in (Notation.GROUP, Notation.V_GROUP, Notation.S_GROUP,
                  Notation.MINUS, Notation.PLUS, Notation.P_LIST,
                  Notation.S_LIST, Notation.SLASH):
@@ -1152,7 +1160,11 @@ def _split_trailing_direction(sym, notation):
         if direction is None:
             return sym, None
         args[-1] = inner
-        return notation.setf(f.sym, tuple(args)), direction
+        # Carry `f.props` across the rebuild.  A GROUP's bracket kind lives
+        # there, and dropping it produced a node the writer cannot spell
+        # (`KeyError: 'br'`) for every `\frac{\pi}{2^-}`-style point --
+        # the one spelling this frac walk still serves.
+        return (notation.setf(f.sym, tuple(args), **f.props), direction)
     return sym, None
 
 

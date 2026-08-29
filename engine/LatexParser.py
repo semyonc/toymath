@@ -643,12 +643,16 @@ class MathParser(object):
         p[0] = Symbol(p[1])
 
      # LaTex operators
-     def p_expression_unary(self, p):
-         'expression : unary-op expression'
+     def p_postfix_base_unary(self, p):
+         'postfix-base : unary-op postfix-base'
          p[0] = self.notation.setf(p[1], (p[2],))
 
-     def p_expression_binary(self, p):
-         'expression : binary-op expression expression'
+     def p_postfix_base_binary(self, p):
+         'postfix-base : binary-op postfix-base postfix-base'
+         # A macro APPLICATION is a postfix base, not a bare expression, so a
+         # trailing index/factorial binds to the whole application: the
+         # unbraced `\frac{3}{2}^2` a user types is (3/2)^2, not 3/(2^2).
+         # Same reason `\\binom` keeps scalar arguments just below.
          p[0] = self.notation.setf(p[1], (p[2], p[3]))
 
      def p_expression_color(self, p):
@@ -659,12 +663,12 @@ class MathParser(object):
          'expression : lower DIMEN expression'
          p[0] = self.notation.setf(Symbol(p[1], dimen=p[2]), (p[3],))
 
-     def p_expression_sqrt(self, p):
-         'expression : sqrt expression'
+     def p_postfix_base_sqrt(self, p):
+         'postfix-base : sqrt postfix-base'
          p[0] = self.notation.setf(Symbol(p[1]), (p[2],))
 
-     def p_expression_sqrt_long(self, p):
-        '''expression : sqrt '[' subformula ']'  expression'''
+     def p_postfix_base_sqrt_long(self, p):
+        '''postfix-base : sqrt '[' subformula ']'  postfix-base'''
         p[0] = self.notation.setf(Symbol(p[1]), (p[5],p[3]))
 
      def p_expression_buildrel(self, p):

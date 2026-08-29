@@ -8018,5 +8018,131 @@ class TestCancellationAssumptionCoverage(unittest.TestCase):
             Limits.limit_substitute(rec['result'])['result'], '2')
 
 
+class TestPostfixBindsToTheWholeMacroApplication(unittest.TestCase):
+    """A trailing index/factorial binds to the WHOLE macro application,
+    not to that macro's last argument.
+
+    `\\frac{3}{2}^2` used to parse as `\\frac{3}{2^2}` = 3/4 and report
+    `exact: true` with an agreeing check -- a FALSE GREEN on the spelling a
+    user actually types, invisible to oracle independence because
+    independence governs how consequences are computed, never what the
+    notation MEANS.  It survived because the unit-numerator case that
+    dominates any test corpus agrees with the misreading by coincidence:
+    `\\frac{1}{2}^2` misreads to 1/(2^2), which is also the right answer.
+    """
+
+    def _top(self, latex):
+        sym, notation = P.parse_latex(latex)
+        f = notation.get(sym)
+        return f.sym.name if f is not None else 'SYM'
+
+    def test_unbraced_fraction_power_is_the_whole_fraction(self):
+        rec = Core.evaluate('\\frac{3}{2}^2')
+        self.assertTrue(rec.get('ok'), rec.get('error'))
+        self.assertEqual(rec['result'], '\\frac {9} {4}')
+
+    def test_unit_numerator_case_still_right(self):
+        # THE REASON THE BUG SURVIVED: this one agreed with the misreading.
+        # It must keep agreeing with the CORRECT reading.
+        rec = Core.evaluate('\\frac{1}{2}^2')
+        self.assertTrue(rec.get('ok'), rec.get('error'))
+        self.assertEqual(rec['result'], '\\frac {1} {4}')
+
+    def test_all_three_fraction_spellings_agree(self):
+        results = {Core.evaluate(e)['result'] for e in (
+            '\\frac{3}{2}^2',
+            '{\\frac{3}{2}}^2',
+            '\\left(\\frac{3}{2}\\right)^2')}
+        self.assertEqual(results, {'\\frac {9} {4}'})
+
+    def test_the_whole_frac_family_binds_the_same_way(self):
+        for name in ('frac', 'dfrac', 'tfrac', 'cfrac'):
+            self.assertEqual(self._top('\\%s{a}{b}^2' % name), 'index')
+
+    def test_factorial_and_subscript_bind_outside_too(self):
+        # Same defect, other postfix operators: `\\frac{a}{b}!` was
+        # `\\frac{a}{b!}` and `\\frac{a}{b}_1` was `\\frac{a}{b_1}`.
+        self.assertEqual(self._top('\\frac{a}{b}!'), 'factorial')
+        self.assertEqual(self._top('\\frac{a}{b}_1'), 'index')
+
+    def test_sqrt_power_is_the_square_of_the_root(self):
+        # `\\sqrt{x}^2` used to BE `\\sqrt{x^2}` = |x|, and the writer spelled
+        # that graph back as `\\sqrt{x}^{2}`, so the misreading round-tripped.
+        self.assertEqual(P.write_latex(*P.parse_latex('\\sqrt{x}^2')),
+                         '{\\sqrt{x}}^{2}')
+        # THE PIN: this was True before the fix.  The two spellings are now
+        # the different expressions they always meant.
+        self.assertFalse(P.same_expression('\\sqrt{x}^2', '\\sqrt{x^2}'))
+
+    def test_sqrt_power_now_refuses_on_the_domain_it_really_has(self):
+        # The old `no` cited x = -2.33 as a counterexample to
+        # `\\sqrt{x}^2 = x` while silently comparing |x| to x.  The refusal
+        # is still `no`, but now for the true reason: the left side is
+        # undefined there.
+        rec = Core.equal_exprs('\\sqrt{x}^2', 'x')
+        self.assertEqual(rec['verdict'], 'no')
+        self.assertIn('domain mismatch', rec['method'])
+        self.assertIn('is not', rec['reason'])
+
+    def test_accent_macros_bind_the_same_way(self):
+        self.assertEqual(self._top('\\vec{v}^2'), 'index')
+        self.assertEqual(self._top('\\hat{x}^2'), 'index')
+
+    def test_binom_precedent_is_unchanged(self):
+        # `\\binom` already kept scalar arguments for exactly this reason.
+        self.assertEqual(self._top('\\binom{n}{k}^2'), 'index')
+
+    def test_unbraced_nested_macro_arguments_still_parse(self):
+        # NEGATIVE PIN.  Restricting these arguments to `scalar` -- the
+        # obvious reading of the `\\binom` precedent -- would have broken
+        # every unbraced nested macro argument.  They take a postfix BASE,
+        # which is a macro application itself.
+        self.assertEqual(P.write_latex(*P.parse_latex('\\sqrt\\frac{1}{2}')),
+                         '\\sqrt\\frac {1} {2}')
+        self.assertEqual(P.write_latex(*P.parse_latex('\\frac\\sqrt{2}{3}')),
+                         '\\frac {\\sqrt{2}} {3}')
+
+    def test_the_fraction_power_law_is_now_reachable(self):
+        rec = Core.equal_exprs('\\frac{a}{b}^2', '\\frac{a^2}{b^2}')
+        self.assertEqual(rec['verdict'], 'yes')
+
+
+class TestOneSidedLimitSpellingsSurviveTheBindingFix(unittest.TestCase):
+    """THE LANDMINE.  `_approach_point` documented the old denominator
+    binding as the mechanism it DEPENDS ON: `\\frac{\\pi}{2}^-` used to
+    hang the direction marker on the denominator and be recovered by
+    `_split_trailing_direction`'s frac walk.  After the fix that spelling
+    is an ordinary top-level INDEX, so it must be handled by the OTHER
+    branch -- and the genuine-precedence slash form must still reach the
+    walk it was written for.
+    """
+
+    def _dir(self, expr):
+        p = Limits._limit_parts(expr)
+        return p['point_latex'], p['direction']
+
+    def test_frac_marker_now_read_at_the_top_level(self):
+        self.assertEqual(self._dir('\\lim_{x \\to \\frac{\\pi}{2}^-} \\cos x'),
+                         ('\\frac {\\pi} {2}', 'left'))
+
+    def test_slash_form_still_needs_the_trailing_walk(self):
+        self.assertEqual(self._dir('\\lim_{x \\to \\pi/2^-} \\cos x'),
+                         ('\\pi /2', 'left'))
+
+    def test_explicitly_braced_denominator_marker_still_recovered(self):
+        # The frac branch of the walk is NOT dead -- this spelling still
+        # reaches it.
+        self.assertEqual(
+            self._dir('\\lim_{x \\to \\frac{\\pi}{2^-}} \\cos x')[1], 'left')
+
+    def test_a_powered_endpoint_is_still_two_sided(self):
+        self.assertEqual(self._dir('\\lim_{x \\to a^2} x')[1], 'two-sided')
+
+    def test_one_sided_limit_still_certifies(self):
+        rec = Limits.limit_evaluate('\\lim_{x \\to \\frac{\\pi}{2}^-} \\cos x', '0')
+        self.assertTrue(rec.get('ok'), rec.get('error'))
+        self.assertEqual(rec['check']['status'], 'agree')
+
+
 if __name__ == '__main__':
     unittest.main()
