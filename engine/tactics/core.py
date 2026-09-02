@@ -433,8 +433,16 @@ def _substitute_check(expr, result, var, value, samples=8, seed=20260705):
                               write_latex(sp2[0], n2), var, value),
             _substitute_check(write_latex(sp1[1], n1),
                               write_latex(sp2[1], n2), var, value))
-    variables = (free_symbols(s1, n1) | free_symbols(s2, n2)
-                 | free_symbols(vs, vn)) - {var}
+    # The result and the value live at the SAME point; only the input is
+    # read at var := value(point). So `var` is sampled whenever the value
+    # or the result mentions it — the shift `x -> x+1` and the scaling
+    # `x -> 2x` — and dropped otherwise, which keeps every draw of the
+    # value-free path identical to what it was. Measured before this: with
+    # `var` removed from the point, `x+1` could not be evaluated at any
+    # draw, so every substitution of that shape recorded an unchecked
+    # step, and a planted `x^2 -> (x+1)^3` could not be accused.
+    variables = (free_symbols(s2, n2) | free_symbols(vs, vn)
+                 | (free_symbols(s1, n1) - {var}))
     rng = random.Random(seed)
     agreed = 0
     tried = 0
@@ -442,9 +450,9 @@ def _substitute_check(expr, result, var, value, samples=8, seed=20260705):
         tried += 1
         env = _sample_point(variables, rng)
         try:
-            env[var] = numeric_eval(vs, vn, env)
-            v1 = numeric_eval(s1, n1, env)
-            del env[var]
+            env_in = dict(env)
+            env_in[var] = numeric_eval(vs, vn, env)
+            v1 = numeric_eval(s1, n1, env_in)
             v2 = numeric_eval(s2, n2, env)
         except (EvalError, ZeroDivisionError, ValueError, OverflowError):
             continue
@@ -1876,7 +1884,17 @@ def evaluate(expr):
         return _error('evaluate', args,
                       'matrix-valued expression: evaluate returns scalars; '
                       'expand collects matrix terms instead')
+    # One-legged by construction: the value IS the oracle's evaluation, so
+    # no independent check exists to attach. Say so in the record rather
+    # than omit the field — every transforming record carries a `check`,
+    # and a missing one was being defaulted to `skipped` by the ledger
+    # while the tool reply the model reads carried nothing (gen 106 audit:
+    # 4 such records in the suite, `\sqrt{16}`, `5!`, `\sin 0`).
     return _result('evaluate', args, expr, repr(round(v, 12)),
+                   check={'status': 'skipped',
+                          'reason': 'float value is the numeric oracle\'s '
+                                    'own evaluation; there is no '
+                                    'independent second leg'},
                    extra={'exact': False})
 
 

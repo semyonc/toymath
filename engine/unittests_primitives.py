@@ -8307,5 +8307,101 @@ class TestDerivativeSpellingIsRefusedAtTheDoor(unittest.TestCase):
         self.assertIn('derivative-operator spelling', replay['reason'])
 
 
+class TestSkippedChecksCannotHideAWrongStep(unittest.TestCase):
+    """Invariant audit (gen 106): a transforming step whose check is
+    `skipped` is still recorded as `ok`, so a `skipped` that should have
+    been `agree` or a refusal is an unchecked step hiding in plain sight.
+    Two families measured recording wrong or unchecked steps that way."""
+
+    # ---- substitute: the check leg was dead for x -> g(x)
+
+    def test_a_shift_substitution_is_checked(self):
+        # measured before: `skipped, no evaluable sample points` on all
+        # three, because `x` was removed from the sample point and `x+1`
+        # could not be evaluated at any draw
+        for expr, value in [('x^2', 'x+1'), ('\\ln x', 'x+1'),
+                            ('\\sin x', '2x'), ('e^{x} e^{x}', 'x+1'),
+                            ('\\frac{1}{x}', 'x-1')]:
+            with self.subTest(expr=expr, value=value):
+                rec = Core.substitute(expr, 'x', value)
+                self.assertTrue(rec['ok'], rec)
+                self.assertEqual(rec['check']['status'], 'agree', rec)
+                self.assertGreater(rec['check']['samples'], 0)
+
+    def test_the_leg_can_now_accuse_a_wrong_shift(self):
+        # measured before: skipped — a planted wrong result was unaccusable
+        check = Core._substitute_check('x^2', '(x+1)^3', 'x', 'x+1')
+        self.assertEqual(check['status'], 'disagree', check)
+        check = Core._substitute_check('x^2', '(x+1)^2', 'x', 'x+1')
+        self.assertEqual(check['status'], 'agree', check)
+
+    def test_value_free_of_the_variable_keeps_its_draws(self):
+        # verdict identity for the path that already worked: the sampled
+        # variable set is unchanged, so the same seed draws the same points
+        for expr, value in [('x^2', 'y'), ('x^2', '2'), ('x^2+1', 't'),
+                            ('\\ln x', '2')]:
+            with self.subTest(expr=expr, value=value):
+                rec = Core.substitute(expr, 'x', value)
+                self.assertEqual(rec['check']['status'], 'agree', rec)
+                self.assertEqual(rec['check']['samples'], 8)
+        check = Core._substitute_check('x^2', 'y^3', 'x', 'y')
+        self.assertEqual(check['status'], 'disagree')
+
+    def test_a_relation_shift_is_checked_per_side(self):
+        rec = Core.substitute('x^2 = 2x', 'x', 'x+1')
+        self.assertTrue(rec['ok'], rec)
+        self.assertEqual(rec['check']['status'], 'agree', rec)
+
+    # ---- differentiate: the integral guard saw only the head factor
+
+    def test_product_rule_refuses_an_indefinite_integral_behind_a_factor(self):
+        # measured before: `2 \\int 2x dx + 2 \\int x^2 d` (product rule
+        # across the integral sign), recorded ok with a skipped check
+        for expr in ['2\\int x^2 \\, dx + 1', 'x \\int e^{x} \\, dx',
+                     '\\sin x \\int e^{x} \\, dx',
+                     '3 x^2 \\int \\ln x \\, dx']:
+            with self.subTest(expr):
+                rec = Differentiation.differentiate(expr, 'x')
+                self.assertFalse(rec['ok'], rec)
+                self.assertIn('integrate first', rec['error'])
+
+    def test_a_definite_integral_behind_a_factor_asks_for_its_own_step(self):
+        for expr in ['2\\int_{0}^{x} t \\, dt', 'x \\int_{0}^{x} t \\, dt']:
+            with self.subTest(expr):
+                rec = Differentiation.differentiate(expr, 'x')
+                self.assertFalse(rec['ok'], rec)
+                self.assertIn('its own step', rec['error'])
+
+    def test_the_sanctioned_integral_derivatives_are_unchanged(self):
+        bare = Differentiation.differentiate('\\int x \\, dx', 'x')
+        self.assertFalse(bare['ok'])
+        self.assertIn('integrate first', bare['error'])
+        ftc = Differentiation.differentiate(
+            '\\frac{d}{dx}\\int_{0}^{x^{2}}\\sin t \\, dt', 'x')
+        self.assertTrue(ftc['ok'], ftc)
+        self.assertEqual(ftc['check']['status'], 'agree')
+        plain = Differentiation.differentiate('\\int_{0}^{x} t \\, dt', 'x')
+        self.assertTrue(plain['ok'], plain)
+        self.assertEqual(Core.equal_exprs(plain['result'], 'x')['verdict'],
+                         'yes')
+
+    # ---- evaluate: the float path carried no check field at all
+
+    def test_a_float_evaluation_says_it_is_one_legged(self):
+        # measured before: `check` absent from the record; the ledger
+        # defaulted it to skipped while the tool reply said nothing
+        for expr in ['\\sqrt{16}', '5!', '\\binom{5}{2}', '\\sin 0']:
+            with self.subTest(expr):
+                rec = Core.evaluate(expr)
+                self.assertTrue(rec['ok'], rec)
+                self.assertFalse(rec['exact'])
+                self.assertEqual(rec['check']['status'], 'skipped')
+                self.assertIn('no independent second leg',
+                              rec['check']['reason'])
+        exact = Core.evaluate('\\frac{3}{2}^2')
+        self.assertTrue(exact['exact'])
+        self.assertEqual(exact['check']['status'], 'agree')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -159,18 +159,16 @@ def _diff(sym, notation, var):
     raise PrimitiveError(f'no derivative rule for {op.name}')
 
 
-def _diff_product(args, notation, var):
-    # segment the p-list into differentiable units (function applications
-    # bind the factors that follow them, up to the next function name)
-    units = []
-    args = [a for a in args if not (isinstance(a, Symbol)
-                                    and a.name in Notation.styles)]
-    if args:
-        # an integral-shaped product is a binder, not a product: the
-        # rule walk must refuse it rather than product-rule across the
-        # integral sign (measured: d/dx \int x^2 dx once returned
-        # `\int 2x dx + \int x^2 d`)
-        base = args[0]
+def _refuse_integral_factor(args, notation):
+    """An integral-shaped product is a binder, not a product: the rule
+    walk must refuse it rather than product-rule across the integral sign
+    (measured: d/dx \\int x^2 dx once returned `\\int 2x dx + \\int x^2 d`).
+    The binder captures rightward from WHEREVER the `\\int` sits, so the
+    scan covers every factor, not only the head — measured before this:
+    `2\\int x^2 dx + 1` and `x \\int e^x dx` product-ruled across the
+    sign and recorded `2\\int 2x dx + 2\\int x^2 d` with a skipped check."""
+    for a in args:
+        base = a
         idx = notation.getf(base, Notation.INDEX)
         if idx is not None:
             base = idx.args[0]
@@ -186,6 +184,15 @@ def _diff_product(args, notation, var):
                 'integral (the derivative rules do not reach across an '
                 'integral sign); integrate first, then differentiate '
                 'the result')
+
+
+def _diff_product(args, notation, var):
+    # segment the p-list into differentiable units (function applications
+    # bind the factors that follow them, up to the next function name)
+    units = []
+    args = [a for a in args if not (isinstance(a, Symbol)
+                                    and a.name in Notation.styles)]
+    _refuse_integral_factor(args, notation)
 
     def is_func_head(a):
         return _is_func_symbol(a, notation) or _diff_func_power(a, notation)
@@ -234,6 +241,9 @@ def _diff_product(args, notation, var):
 def _prod_diff(syms, notation, var):
     """Product rule over a bare list of factor symbols; returns
     (expr_latex, derivative_latex)."""
+    # a function argument captures rightward, so `\\sin x \\int e^x dx`
+    # hands this walk the factor list [x, \\int, e^x, dx] — same refusal
+    _refuse_integral_factor(list(syms), notation)
     exprs, derivs = [], []
     for s in syms:
         e, d = _diff(s, notation, var)

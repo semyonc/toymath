@@ -69,7 +69,15 @@ Two layers coexist:
 - Every transforming primitive returns
   `{ok, op, args, input, result, assumptions, check}` and is spot-checked
   by the numeric oracle (or marked exact). An unchecked transformation is a
-  regression.
+  regression. A `skipped` check is recorded and shown as unchecked, which
+  is honest only when the oracle genuinely cannot reach the input; measured
+  (gen 106 audit): a check leg can be DEAD on inputs the oracle evaluates
+  fine (`substitute`'s leg dropped the variable from the sample point, so
+  every `x -> x+1` recorded unchecked and a planted wrong result could not
+  be accused), and a symbolic walk can RECORD what it could not read (the
+  product rule differentiated across an `\int` that was not the head
+  factor). Audit `ok`+`skipped` records on opaque-atom inputs, not only
+  `disagree`.
 - The numeric oracle must share **nothing** with the symbolic code path —
   the two independent trust legs are the design.
 - A `disagree` verdict needs evidence too. It is a positive claim that two

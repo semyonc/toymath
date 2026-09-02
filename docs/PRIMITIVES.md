@@ -589,7 +589,15 @@ writer, comparer, and replicator landmines.
   divergence or conditional-convergence test; a refusal is never
   evidence of divergence.
 - Numeric oracle `skipped` means the checker lacks evidence. It must never be
-  presented as a counterexample or a successful verification.
+  presented as a counterexample or a successful verification. A skipped step
+  is still recorded, and every view marks it unchecked. Two shapes are
+  therefore audited rather than tolerated: a check that skips on input the
+  oracle CAN evaluate (a dead leg — `substitute`'s check could not evaluate
+  `x -> x+1` at any draw until the variable was sampled), and a symbolic walk
+  that records a result it could not read instead of refusing (the product
+  rule once differentiated across an integral sign that was not the head
+  factor). Where the oracle genuinely cannot reach — an unevaluated integral
+  inside a larger expression — the step stays honest ignorance.
 
 ## Adding or changing a tactic
 
