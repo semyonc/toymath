@@ -8144,5 +8144,168 @@ class TestOneSidedLimitSpellingsSurviveTheBindingFix(unittest.TestCase):
         self.assertEqual(rec['check']['status'], 'agree')
 
 
+class TestDerivativeSpellingIsRefusedAtTheDoor(unittest.TestCase):
+    """`\\frac{d}{dx} X` is an operator only to `diff`; everywhere else the
+    two trust legs read it as a literal fraction and cancel the d's, and
+    since both misread it the same way they AGREE. The ledger could record
+    `d/dx x^2 = x` with an agreeing check while the correct `2x` was refused
+    as "not mechanically equal". Every primitive except the one door now
+    refuses the spelling at parse time — the ellipsis guard's shape — and
+    the refusal is a veto (any position, any order, any font), which a
+    reading could never be."""
+
+    LEIBNIZ = '\\frac{d}{dx} x^2'
+
+    def _refused(self, rec):
+        self.assertFalse(rec.get('ok'), rec)
+        self.assertIn('derivative-operator spelling', rec['error'])
+        self.assertIn('diff', rec['error'])
+        return rec['error']
+
+    def test_rewrite_as_no_longer_admits_the_misreading(self):
+        # the false green: recordable as a checked step before this round
+        self._refused(Core.rewrite_as(self.LEIBNIZ, 'x'))
+        # and the correct answer is no longer refused as "not equal" — it
+        # is refused for the honest reason, naming the door that closes it
+        self._refused(Core.rewrite_as(self.LEIBNIZ, '2x'))
+
+    def test_equal_refuses_instead_of_answering_either_way(self):
+        # was: yes for x (false), no for 2x (false)
+        self._refused(Core.equal_exprs(self.LEIBNIZ, 'x'))
+        self._refused(Core.equal_exprs(self.LEIBNIZ, '2x'))
+        self._refused(Core.equal_exprs('2x', self.LEIBNIZ))
+
+    def test_differential_in_numerator_form_is_refused_too(self):
+        # was: rewrite_as(dy/dx -> y/x) admitted with an agreeing check
+        self._refused(Core.rewrite_as('\\frac{d y}{d x}', '\\frac{y}{x}'))
+        self._refused(Core.rewrite_as('\\frac{d f(x)}{dx}',
+                                      '\\frac{f(x)}{x}'))
+
+    def test_expand_no_longer_cancels_the_ds(self):
+        # was: an ok record, result `\int.../x`, check skipped
+        self._refused(Core.expand(
+            '\\frac{d}{dx}\\int_{0}^{x^{2}}\\sin t \\, dt'))
+        self._refused(Core.expand(self.LEIBNIZ))
+
+    def test_substitute_and_collect_refuse_as_well(self):
+        # was: substitute gave `\frac{d}{d(2)}(2)^2`, check agree
+        self._refused(Core.substitute(self.LEIBNIZ, 'x', '2'))
+        self._refused(Core.collect(self.LEIBNIZ, 'x'))
+
+    def test_the_veto_is_wider_than_the_reading(self):
+        # derivative_operator_parts reads a top-level first-order prefix
+        # only; each of these escaped it and was a false green
+        cases = {
+            'nested': ('x + \\frac{d}{dx} x^2', '2x'),
+            'higher order': ('\\frac{d^2}{dx^2} x^3', 'dx'),
+            'upright d': ('\\frac{\\mathrm{d}}{\\mathrm{d}x} x^2', 'x'),
+            'dfrac': ('\\dfrac{d}{dx} x^2', 'x'),
+            'denominator position': ('\\frac{1}{\\frac{d}{dx} x^2}',
+                                     '\\frac{1}{x}'),
+            'inside an integral': ('\\int \\frac{d}{dx} x^2 \\, dx', 'x'),
+        }
+        for label, (expr, proposal) in cases.items():
+            with self.subTest(label):
+                self._refused(Core.rewrite_as(expr, proposal))
+
+    def test_the_refusal_names_the_spelling_it_saw(self):
+        error = self._refused(Core.rewrite_as('x + \\frac{d}{dx} x^2', '2x'))
+        self.assertIn('\\frac {d} {dx}', error)
+        error = self._refused(Core.rewrite_as('\\frac{d^2}{dx^2} x^3', 'dx'))
+        self.assertIn('d^{2}', error)
+
+    def test_diff_still_reads_every_sanctioned_spelling(self):
+        for expr, var, expected in [
+                ('\\frac{d}{dx} x^2', 'x', '2x'),
+                ('\\frac{d}{dx} x^2', None, '2x'),
+                ('\\frac{d}{d x} \\left(x^2+1\\right)', 'x', '2x'),
+                ('\\frac{d (x^3+1)}{d x}', 'x', '3x^2'),
+                ('\\dfrac{d}{dx} \\sin x', 'x', '\\cos x')]:
+            with self.subTest(expr):
+                rec = Differentiation.differentiate(expr, var)
+                self.assertTrue(rec['ok'], rec)
+                self.assertEqual(rec['check']['status'], 'agree')
+                self.assertEqual(
+                    Core.equal_exprs(rec['result'], expected)['verdict'],
+                    'yes')
+        ftc = Differentiation.differentiate(
+            '\\frac{d}{dx}\\int_{0}^{x^{2}}\\sin t \\, dt', 'x')
+        self.assertTrue(ftc['ok'], ftc)
+        self.assertEqual(ftc['check']['status'], 'agree')
+
+    def test_diff_now_reads_the_upright_d(self):
+        # measured before this round: `1`, check agree — the reader did not
+        # see \mathrm{d} as d, so the tactic differentiated the literal
+        # fraction d x^2 / (d x) = x
+        rec = Differentiation.differentiate('\\frac{\\mathrm{d}}{\\mathrm{d}x} x^2', 'x')
+        self.assertTrue(rec['ok'], rec)
+        self.assertEqual(Core.equal_exprs(rec['result'], '2x')['verdict'],
+                         'yes')
+        self.assertEqual(
+            P.derivative_operator_parts('\\frac{\\mathrm{d}}{\\mathrm{d}x} x^2'),
+            ('x', 'x^{2}'))
+
+    def test_diff_refuses_an_operator_it_cannot_read(self):
+        # measured before this round: `2` and `d`, both check agree — the
+        # sanctioned door itself misread what its reader could not peel
+        self._refused(Differentiation.differentiate('x + \\frac{d}{dx} x^2', 'x'))
+        self._refused(Differentiation.differentiate('\\frac{d^2}{dx^2} x^3', 'x'))
+        self._refused(Differentiation.differentiate(
+            '\\frac{d}{dx}\\left(x + \\frac{d}{dx} x^2\\right)', 'x'))
+
+    def test_ordinary_fractions_with_a_d_are_untouched(self):
+        # negative pins: a `d` that is a variable, a differential that is an
+        # integral's, and denominators that are not d<var>
+        for expr in ['\\frac{d}{2} x', '\\frac{a d}{d x}', '\\frac{d}{dx+1}',
+                     '\\frac{d}{d}', '\\frac{dx}{2}', '\\frac{d}{b} x',
+                     '\\frac{a}{d x} x', '\\int \\frac{dx}{x^2+1}',
+                     '\\int \\frac{x \\, dx}{x^2+1}', '\\frac{x^2-1}{x-1}',
+                     '\\frac{d_1}{d x}', '\\frac{d_1 y}{d_1 x}']:
+            with self.subTest(expr):
+                P.parse_latex(expr)          # must not raise
+        rec = Core.expand('\\frac{a d}{d x}')
+        self.assertTrue(rec['ok'], rec)
+        self.assertEqual(rec['check']['status'], 'agree')
+
+    def test_structural_readers_still_tolerate_the_spelling(self):
+        # comparing or rendering a spelling is not doing math on it: the
+        # ledger records the Leibniz string as a differentiate step's INPUT
+        # and chain linkage, premises, claims and the rendered cell all read
+        # it back
+        self.assertTrue(P.same_expression('\\frac{d}{dx} x^2',
+                                          '\\frac{d}{d x} {x^2}'))
+        self.assertFalse(P.covers_goal('x^2', '\\frac{d}{dx} x^2'))
+        self.assertEqual(P.display_latex('\\frac{d}{dx} x*y'),
+                         '\\frac{d}{dx} x \\cdot y')
+        ledger = Ledger()
+        ledger.record_claim('\\frac{d}{dx} x^2 = 2x')
+        self.assertEqual(ledger.claims[0]['statement'], '\\frac{d}{dx} x^2 = 2x')
+        from cell_input import preview
+        segments = preview('diff! \\frac{d}{dx} x^2', command_names=('diff',))
+        self.assertIsNotNone(segments)
+        self.assertEqual([s['kind'] for s in segments], ['command', 'math'])
+
+    def test_a_differentiate_step_still_chains_and_replays(self):
+        ledger = Ledger()
+        ledger.record(Differentiation.differentiate('\\frac{d}{dx} x^2', 'x'))
+        ledger.record(Core.expand('2x + 0'))
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_a_recorded_false_green_no_longer_replays(self):
+        # a ledger written by the old engine carries the wrong step as a
+        # checked record; replay re-runs it through the same primitive and
+        # the door now refuses it, so the artifact is honestly red
+        ledger = Ledger()
+        ledger.record({
+            'ok': True, 'op': 'rewrite_as',
+            'args': {'expr': '\\frac{d}{dx} x^2', 'new_expr': 'x'},
+            'input': '\\frac{d}{dx} x^2', 'result': 'x', 'assumptions': [],
+            'check': {'status': 'agree',
+                      'method': 'proposal equality via equal? (canonical)'}})
+        replay = ledger.replay()
+        self.assertEqual(replay['status'], 'failed')
+        self.assertIn('derivative-operator spelling', replay['reason'])
+
+
 if __name__ == '__main__':
     unittest.main()

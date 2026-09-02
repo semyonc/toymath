@@ -295,7 +295,8 @@ def _parameter_constraints(text):
             continue
         latex = segment.get('latex') or ''
         try:
-            sym, notation = primitives.parse_latex(latex)
+            sym, notation = primitives.parse_latex(latex,
+                                                   allow_derivative=True)
         except Exception:
             continue
         comp = notation.getf(sym, Notation.COMP)

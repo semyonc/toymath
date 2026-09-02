@@ -460,6 +460,27 @@ if isinstance(n, IntegerValue): ...
   THREE consumers (tactic, diff! inference, goal closure incl. the premise
   line) and they must stay one function, or the checked step and the
   closure claim could read the ask differently.
+- The Leibniz spelling is REFUSED AT THE PARSE DOOR everywhere else.
+  `parse_latex` vetoes any differential-quotient fraction — `d`, `d^n` or
+  `d <expr>` over `d<var>` or `d<var>^n`, in any position, `\mathrm{d}`
+  included — unless the caller passes `allow_derivative=True`. Same shape
+  as the ellipsis guard beside it, and for the same reason: BOTH trust legs
+  read the spelling as a literal fraction and cancel the d's, so they
+  AGREED on the misreading. Measured before the veto: `rewrite_as` admitted
+  `\frac{d}{dx} x^2 -> x` with an agreeing check and refused the correct
+  `2x`; `expand` cancelled the d's; `substitute` wrote `\frac{d}{d(2)}`;
+  and `differentiate` ITSELF returned `2` for `x + \frac{d}{dx} x^2` and
+  `d` for `\frac{d^2}{dx^2} x^3`, both agreeing. The veto is NOT a fourth
+  reader-consumer: it classifies nothing (no variable, no operand) and only
+  refuses, which is exactly why it may be wider than the reading. Who opts
+  in: the reader itself, and STRUCTURAL sites that compare or render a
+  spelling without doing math on it — `_normal_form`/`same_expression`,
+  `display_latex`, the integral and body readers, `cell_input` preview,
+  `latex_type` (the direct tier's typed-input check trips there first),
+  the claim, selection and route-matcher shape checks. Every
+  `allow_ellipsis=True` site except the two ellipsis DOORS is such a site.
+  The oracle legs stay on the default on purpose: an oracle that tolerated
+  the spelling would evaluate the misreading and agree with it.
 - LANDMINE: function application is a READING CONVENTION over a flat P_LIST,
   not a DAG node, so an argument's grouping is the ONLY thing separating
   `\cos(x) y` from `\cos x y` (which evaluate to 0.449 and 0.990 at x=0.3,

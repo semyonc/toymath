@@ -964,7 +964,7 @@ def make_api(session):
                 shared ledger.
         """
         try:
-            primitives.parse_latex(expr)
+            primitives.parse_latex(expr, allow_derivative=True)
         except primitives.PrimitiveError as exc:
             session.note_refusal()
             return json.dumps({'ok': False, 'op': 'set_result',

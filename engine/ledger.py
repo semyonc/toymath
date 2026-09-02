@@ -202,7 +202,8 @@ def _relation_parts(statement):
     *_from_ellipsis step whose recorded assumption interprets it."""
     import primitives
     from notation import Notation
-    sym, notation = primitives.parse_latex(statement, allow_ellipsis=True)
+    sym, notation = primitives.parse_latex(statement, allow_ellipsis=True,
+                                           allow_derivative=True)
     comp = notation.getf(sym, Notation.COMP)
     if comp is None:
         return None
@@ -294,7 +295,7 @@ def _structural_members(expr):
     import primitives
     from notation import Notation
     try:
-        sym, notation = primitives.parse_latex(expr)
+        sym, notation = primitives.parse_latex(expr, allow_derivative=True)
     except Exception:
         return []
     for name in _ASSERTED_MEMBER_CONTAINERS:
@@ -533,7 +534,8 @@ class Ledger(object):
         if not statement:
             raise ValueError('empty claim')
         try:
-            primitives.parse_latex(statement, allow_ellipsis=True)
+            primitives.parse_latex(statement, allow_ellipsis=True,
+                                   allow_derivative=True)
         except primitives.PrimitiveError as e:
             raise ValueError(str(e))
         if _relation_parts(statement) is None:
@@ -897,7 +899,7 @@ class Ledger(object):
         if not isinstance(result, str) or not result.strip():
             return 'missing selected result'
         try:
-            primitives.parse_latex(result)
+            primitives.parse_latex(result, allow_derivative=True)
         except primitives.PrimitiveError as exc:
             return f'invalid selected result: {exc}'
         if selection.get('hash') != _selection_hash(
@@ -1123,7 +1125,8 @@ class Ledger(object):
                 # claim is recordable and closes only through an
                 # interpretation step, so replay must not reject it here
                 primitives.parse_latex(claim.get('statement', ''),
-                                       allow_ellipsis=True)
+                                       allow_ellipsis=True,
+                                       allow_derivative=True)
                 if claim.get('hash') != _claim_hash(
                         claim.get('statement', ''), claim.get('parent')):
                     raise ValueError('claim hash mismatch')

@@ -432,7 +432,8 @@ def _math_segment(text):
     import primitives              # deferred: engine import, not a hot path
 
     try:
-        sym, notation = primitives.parse_latex(text, allow_ellipsis=True)
+        sym, notation = primitives.parse_latex(text, allow_ellipsis=True,
+                                               allow_derivative=True)
         latex = primitives.write_latex(sym, notation)
     except Exception:
         return None

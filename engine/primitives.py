@@ -51,7 +51,8 @@ _ELLIPSIS_RE = re.compile(r'\\(?:[lcvdh])?dots[bcimo]?(?![A-Za-z])')
 _DISPLAY_STAR_RE = re.compile(r'(?<!\\)[ \t]*\*[ \t]*')
 
 
-def parse_latex(latex, allow_ellipsis=False, command_names=None):
+def parse_latex(latex, allow_ellipsis=False, command_names=None,
+                allow_derivative=False):
     # the lexer has no bare < / > tokens, only the \lt / \gt commands
     if not allow_ellipsis and _ELLIPSIS_RE.search(latex):
         raise PrimitiveError(
@@ -73,6 +74,22 @@ def parse_latex(latex, allow_ellipsis=False, command_names=None):
         fresh = Notation()
         sym = _ApplicationPowerNormalizer(notation, fresh)(sym)
         notation = fresh
+    # The Leibniz spelling \frac{d}{dx} is the same kind of door: BOTH
+    # trust legs read it as a literal fraction and cancel the d's, so they
+    # AGREED on `d/dx x^2 = x`. Every primitive refuses it here except the
+    # one door that interprets it (`derivative_operator_parts`, i.e. the
+    # differentiate tactic) and the structural sites that only compare or
+    # render a spelling. A veto, not a reading: it classifies nothing, so it
+    # may be wider than the reader (any position, any order, \mathrm{d}).
+    if not allow_derivative:
+        hit = _differential_quotient(sym, notation)
+        if hit is not None:
+            raise PrimitiveError(
+                f'{write_latex(hit, notation)} is a derivative-operator '
+                f'spelling: read as an ordinary fraction its d\'s cancel, '
+                f'and only diff reads it as an operator. Call diff on the '
+                f'operand (it reads the operator itself), or cite the '
+                f'recorded derivative step\'s result')
     return sym, notation
 
 
@@ -321,7 +338,8 @@ def _peel_redundant_brackets(sym, notation):
 def _normal_form(latex, allow_ellipsis=False):
     """Parse and print with {}-groups stripped: two strings with equal
     normal forms parse to the same expression."""
-    sym, notation = parse_latex(latex, allow_ellipsis=allow_ellipsis)
+    sym, notation = parse_latex(latex, allow_ellipsis=allow_ellipsis,
+                                allow_derivative=True)
     return _dag_normal_form(sym, notation)
 
 
@@ -371,9 +389,9 @@ def display_latex(latex):
         return latex
     try:
         source_sym, source_notation = parse_latex(
-            latex, allow_ellipsis=True)
+            latex, allow_ellipsis=True, allow_derivative=True)
         display_sym, display_notation = parse_latex(
-            candidate, allow_ellipsis=True)
+            candidate, allow_ellipsis=True, allow_derivative=True)
         from comparer import s_equal
         if (s_equal(source_sym, source_notation,
                     display_sym, display_notation)
@@ -394,7 +412,8 @@ def _operator_body_latex(latex):
         # must not leak its phantom `dx` into the body comparison
         return parts[1]
     try:
-        sym, notation = parse_latex(latex, allow_ellipsis=True)
+        sym, notation = parse_latex(latex, allow_ellipsis=True,
+                                    allow_derivative=True)
     except PrimitiveError:
         return None
     try:
@@ -434,7 +453,7 @@ def definite_integral_parts(latex, var=None):
     FTC tactic's symbolic leg and the quadrature check leg both read
     bounds through here, but neither leg's *computation* is shared."""
     try:
-        sym, notation = parse_latex(latex)
+        sym, notation = parse_latex(latex, allow_derivative=True)
     except PrimitiveError:
         return None
     inner = _peel_groups(sym, notation)
@@ -805,9 +824,37 @@ def definite_integral_evaluator(sym, notation):
     return evaluate
 
 
+_UPRIGHT_D = frozenset({'\\mathrm', '\\operatorname'})
+
+
+def _differential_items(f):
+    """A product's items with spacing/style symbols and the upright-``d``
+    font command dropped, so ``\\mathrm{d}x`` reads as ``d x``."""
+    return [a for a in f.args
+            if not (isinstance(a, Symbol)
+                    and (a.name in Notation.styles or a.name in _UPRIGHT_D))]
+
+
+def _differential_letter(sym, notation):
+    """The bare ``d`` of a differential seen through grouping and the
+    upright ``\\mathrm{d}`` spelling, else None."""
+    while isinstance(sym, Symbol):
+        sym = _peel_groups(sym, notation)
+        f = notation.getf(sym, Notation.P_LIST)
+        if f is None:
+            break
+        items = _differential_items(f)
+        if len(items) != 1:
+            return None
+        sym = items[0]
+    if (isinstance(sym, Symbol) and notation.get(sym) is None
+            and sym.name == 'd'):
+        return sym
+    return None
+
+
 def _is_bare_d(sym, notation):
-    return (isinstance(sym, Symbol) and notation.get(sym) is None
-            and sym.name == 'd')
+    return _differential_letter(sym, notation) is not None
 
 
 def _differential_denominator_var(den, notation):
@@ -815,14 +862,91 @@ def _differential_denominator_var(den, notation):
     f = notation.getf(_peel_groups(den, notation), Notation.P_LIST)
     if f is None:
         return None
-    items = [a for a in f.args if not (isinstance(a, Symbol)
-                                       and a.name in Notation.styles)]
+    items = _differential_items(f)
     if len(items) != 2 or not _is_bare_d(items[0], notation):
         return None
     v = items[1]
     if not (isinstance(v, Symbol) and notation.get(v) is None):
         return None
     return v.name
+
+
+def _d_power(sym, notation):
+    """True for ``d`` or ``d^n`` (the letter of a higher-order operator);
+    a subscripted ``d_1`` is a variable and stays one."""
+    if _is_bare_d(sym, notation):
+        return True
+    if not isinstance(sym, Symbol):
+        return False
+    f = notation.getf(_peel_groups(sym, notation), Notation.INDEX)
+    if f is None or not _is_bare_d(f.args[0], notation):
+        return False
+    sub, _, power, _ = f.args[1]
+    return sub is None and power is not None
+
+
+def _differential_denominator(den, notation):
+    """``d<var>`` or ``d<var>^n`` with a genuine variable, as a VETO
+    predicate (no variable is returned, none is needed)."""
+    f = notation.getf(_peel_groups(den, notation), Notation.P_LIST)
+    if f is None:
+        return False
+    items = _differential_items(f)
+    if len(items) != 2 or not _is_bare_d(items[0], notation):
+        return False
+    v = items[1]
+    if isinstance(v, Symbol) and notation.get(v) is not None:
+        ix = notation.getf(v, Notation.INDEX)
+        if ix is None:
+            return False
+        v = ix.args[0]
+    return (isinstance(v, Symbol) and notation.get(v) is None
+            and v.name != 'd')
+
+
+def _differential_numerator(num, notation):
+    """``d``, ``d^n``, or a product led by one (``d y``, ``d^2 y``)."""
+    if _d_power(num, notation):
+        return True
+    f = notation.getf(_peel_groups(num, notation), Notation.P_LIST)
+    if f is None:
+        return False
+    items = _differential_items(f)
+    return bool(items) and _d_power(items[0], notation)
+
+
+def _differential_quotient(sym, notation):
+    """The first Leibniz-shaped fraction ANYWHERE in the graph — ``d``,
+    ``d^n`` or ``d <expr>`` over ``d<var>`` or ``d<var>^n`` — or None.
+
+    A VETO, not a reading. ``derivative_operator_parts`` reads only a
+    top-level first-order prefix, because a reading must name the operand
+    and the variable; a refusal need not, so this is deliberately wider
+    (nested, higher-order, a denominator position, the ``\\mathrm{d}``
+    spelling) — everything both trust legs would otherwise agree to read
+    as a fraction whose ``d``s cancel. Mirrors the ellipsis guard above:
+    every primitive rejects the spelling at the door except the one door
+    that interprets it."""
+    seen = set()
+    stack = [sym]
+    while stack:
+        s = stack.pop()
+        if isinstance(s, (list, tuple)):
+            stack.extend(s)
+            continue
+        if not isinstance(s, Symbol) or s in seen:
+            continue
+        seen.add(s)
+        f = notation.get(s)
+        if f is None:
+            continue
+        if (len(f.args) == 2
+                and (f.sym == Notation.SLASH or f.sym.name in FRAC_NAMES)
+                and _differential_denominator(f.args[1], notation)
+                and _differential_numerator(f.args[0], notation)):
+            return s
+        stack.extend(f.args)
+    return None
 
 
 def derivative_operator_parts(latex):
@@ -841,7 +965,15 @@ def derivative_operator_parts(latex):
     diff! variable inference, and GOAL CLOSURE — the last being both the
     chain root test (``expr_commands._differentiate_establishes``) and the
     premise line that must not report a Leibniz goal's own operand as a
-    given.  Nothing else re-reads a fraction.  Closure joined the set
+    given.  Nothing else re-reads a fraction — everything else REFUSES one:
+    ``parse_latex`` vetoes any differential-quotient spelling unless told
+    ``allow_derivative=True`` (``_differential_quotient``).  That veto is
+    not a fourth consumer.  It reads no variable and no operand, only
+    refuses, which is why it may be wider than this reading (nested,
+    higher-order, ``\\mathrm{d}``) without ever reading an ask
+    differently; both go through the same ``_is_bare_d`` and
+    ``_differential_items``, so what one calls a differential the other
+    does too.  Closure joined the set
     because a command asked in this notation is answered by a STEP rather
     than by an expression: `d/dx X` restates X in no expression sense, so
     `covers_goal` measured False for every spelling of the live cells, and
@@ -851,15 +983,14 @@ def derivative_operator_parts(latex):
     once, so the checked step and the closure claim cannot disagree about
     what was asked (the gen-68 span principle)."""
     try:
-        sym, notation = parse_latex(latex)
+        sym, notation = parse_latex(latex, allow_derivative=True)
     except PrimitiveError:
         return None
     inner = _peel_groups(sym, notation)
     items = None
     f = notation.getf(inner, Notation.P_LIST)
     if f is not None:
-        items = [a for a in f.args if not (isinstance(a, Symbol)
-                                           and a.name in Notation.styles)]
+        items = _differential_items(f)
         if not items:
             return None
         head = items[0]
@@ -886,8 +1017,7 @@ def derivative_operator_parts(latex):
         nf = notation.getf(num, Notation.P_LIST)
         if nf is None:
             return None
-        nitems = [a for a in nf.args if not (isinstance(a, Symbol)
-                                             and a.name in Notation.styles)]
+        nitems = _differential_items(nf)
         if len(nitems) < 2 or not _is_bare_d(nitems[0], notation):
             return None
         rest = nitems[1:]
@@ -904,7 +1034,8 @@ def _integral_parts_latex(latex):
     the differential itself, so the two spellings of one integral can be
     compared integrand-to-integrand."""
     try:
-        sym, notation = parse_latex(latex, allow_ellipsis=True)
+        sym, notation = parse_latex(latex, allow_ellipsis=True,
+                                    allow_derivative=True)
     except PrimitiveError:
         return None
     inner = _peel_groups(sym, notation)
@@ -1025,7 +1156,8 @@ def covers_goal(input_latex, goal_latex, establishes=False):
 
 
 def _all_bracket_normal_form(latex):
-    sym, notation = parse_latex(latex, allow_ellipsis=True)
+    sym, notation = parse_latex(latex, allow_ellipsis=True,
+                                allow_derivative=True)
     out = Notation()
     return _write_std(_GroupStripper(notation, out, all_brackets=True)(sym),
                       out)

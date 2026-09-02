@@ -162,7 +162,9 @@ either — independence governs how consequences are *computed*, never what is
    the symbolic path and the oracle read an input the same wrong way, they
    agree — correctly, under a meaning the author did not intend. The defence is
    refusing or flagging ambiguous notation at the parse boundary, not more
-   independence downstream.
+   independence downstream — which is what the Leibniz spelling now gets:
+   every primitive except `diff` refuses it at parse time, so the
+   misreading can no longer be checked green.
 
 Both are boundaries of the method rather than defects awaiting a patch, and
 both are listed under **Known boundaries** below.
@@ -535,8 +537,16 @@ writer, comparer, and replicator landmines.
   indefinite integral, which the derivative rules never reach across. The
   Leibniz operator spelling `\frac{d}{d x} (...)` is a reading convention
   with exactly three consumers — the `differentiate` tactic, diff! variable
-  inference, and goal closure — not a notation node; elsewhere it remains an
-  ordinary fraction.
+  inference, and goal closure — not a notation node. Elsewhere it is
+  REFUSED at the parse door rather than read as an ordinary fraction:
+  `equal?`, `rewrite_as`, `expand` and every other primitive decline the
+  spelling and name `diff`, the one door that reads it, while structural
+  readers (chain linkage, claims, the rendered cell) still tolerate it. The
+  veto is wider than the reading — nested, higher-order (`\frac{d^2}{dx^2}`)
+  and `\mathrm{d}` spellings are refused too, and `diff` refuses what its
+  reader cannot peel — because a refusal classifies nothing. What `diff`
+  reads is the first-order prefix and differential-in-numerator forms,
+  upright `\mathrm{d}` included.
 - Goal closure is the third of those consumers because a command asked in
   Leibniz notation is answered by a step, not by an expression. `diff` is
   the one binder-valued tactic whose argument is the OPERAND rather than the

@@ -86,7 +86,8 @@ def math_type(sym, notation):
 def latex_type(latex):
     """Parse and classify one command input/output LaTeX string."""
     import primitives
-    sym, notation = primitives.parse_latex(latex, allow_ellipsis=True)
+    sym, notation = primitives.parse_latex(latex, allow_ellipsis=True,
+                                           allow_derivative=True)
     return math_type(sym, notation)
 
 
@@ -126,7 +127,8 @@ def _split_side_condition(arg_latex):
     import primitives
     try:
         sym, notation = primitives.parse_latex(arg_latex,
-                                               allow_ellipsis=True)
+                                               allow_ellipsis=True,
+                                               allow_derivative=True)
     except primitives.PrimitiveError:
         return arg_latex, None
     f = notation.getf(sym, Notation.P_LIST)

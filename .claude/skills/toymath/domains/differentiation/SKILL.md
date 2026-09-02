@@ -20,7 +20,11 @@ A variable-bound definite integral closes in one `diff` call: for
 the bounds as an assumption, and is checked independently by quadrature plus a
 central difference — do not substitute bounds or differentiate pieces by hand.
 The Leibniz spelling `\frac{d}{d x} (...)` is accepted and names the variable
-itself. Two honest refusals to expect: an integrand that depends on the
+itself — and it is read ONLY here: `equal?`, `rewrite_as`, `expand` and every
+other tactic refuse a `\frac{d}{dx}` spelling (read as a fraction its d's
+would cancel), so state a derivative by its recorded `diff` step's result,
+never by re-spelling the operator into another tactic. Two honest refusals
+to expect: an integrand that depends on the
 differentiation variable (differentiation under the integral sign is not in
 the rule set), and an unevaluated indefinite integral (integrate first, then
 differentiate the result).

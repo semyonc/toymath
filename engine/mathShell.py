@@ -1171,7 +1171,8 @@ class MathShell(object):
             # ellipsis may legitimately appear inside a command argument
             # (the agent interprets it via sum_from_ellipsis); the glue
             # expand() below still rejects it outside command results
-            sym, notation = primitives.parse_latex(text, allow_ellipsis=True)
+            sym, notation = primitives.parse_latex(text, allow_ellipsis=True,
+                                                   allow_derivative=True)
         except primitives.PrimitiveError as e:
             self._do_error(str(e))
             return
@@ -1292,7 +1293,8 @@ class MathShell(object):
 
         try:
             sym, notation = primitives.parse_latex(text,
-                                                   allow_ellipsis=True)
+                                                   allow_ellipsis=True,
+                                                   allow_derivative=True)
         except primitives.PrimitiveError as e:
             self._do_error(str(e))
             return None

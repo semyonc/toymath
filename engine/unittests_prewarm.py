@@ -461,8 +461,11 @@ class TestPreload(unittest.TestCase):
         self.assertNotIn('### core', markdown)
 
     def test_an_over_budget_skill_is_dropped_whole_and_reported(self):
+        # the budget must sit BETWEEN the two units, not hug the smaller one:
+        # differentiation renders at ~2.1k (gen 105; one skill sentence took
+        # it past the 2000 this test used to pin), integration at ~16.6k
         markdown, loaded, dropped = context_prewarm.preload_markdown(
-            ('integration', 'differentiation'), budget=2000)
+            ('integration', 'differentiation'), budget=6000)
         self.assertEqual(loaded, ('differentiation',))
         self.assertEqual(dropped, ('integration',))
         # never truncated: what is present is the complete body
