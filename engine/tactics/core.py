@@ -2592,12 +2592,19 @@ def factor_quadratic(expr, var):
 # checker: equal?
 # ---------------------------------------------------------------------------
 
-def equal_exprs(expr1, expr2, assuming=None):
+def equal_exprs(expr1, expr2, assuming=None, on_domain_of=None):
     """yes / no / unknown. Canonical forms decide the rational fragment;
     the numeric oracle answers probabilistically outside it. Equations are
     compared side by side. `assuming` restricts the question to a stated
     region ("x > 0"): the oracle then samples only there, and a verdict
-    that needed the restriction says so and carries it."""
+    that needed the restriction says so and carries it.
+
+    `on_domain_of` ('expr1' or 'expr2', internal — not a tactic argument)
+    asks the one-directional question a substitution or rewrite door
+    needs: equality wherever THAT side is defined.  A point where the
+    named side is undefined is then outside the claim (counted, never a
+    counterexample); a point where it is defined and the other side is
+    not still refuses.  The verdict says which domain it was decided on."""
     args = {'expr1': expr1, 'expr2': expr2}
     if assuming:
         args['assuming'] = assuming
@@ -2660,7 +2667,8 @@ def equal_exprs(expr1, expr2, assuming=None):
                     'verdict': 'yes', 'method': 'canonical (opaque atoms)'}
     except (NotInFragment, ZeroDivisionError, PrimitiveError):
         pass
-    check = numeric_spot_check(expr1, expr2, samples=20, assumptions=assumed)
+    check = numeric_spot_check(expr1, expr2, samples=20, assumptions=assumed,
+                               on_domain_of=on_domain_of)
 
     def conditional(rec, method):
         """Every verdict the restricted sampling produced carries the
@@ -2677,6 +2685,8 @@ def equal_exprs(expr1, expr2, assuming=None):
             method = (f'{method}, integer domain only '
                       f'({names} integer-valued where the expression is '
                       f'defined)')
+        if check.get('decided_on'):
+            method = f'{method}, on the domain of {check["decided_on"]}'
         if assumed:
             rec['method'] = f'{method} under the stated assumptions'
             rec['assumptions'] = list(assumed)

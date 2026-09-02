@@ -80,6 +80,29 @@ Two layers coexist:
   `disagree`.
 - The numeric oracle must share **nothing** with the symbolic code path —
   the two independent trust legs are the design.
+- The oracle's infinite-tail ladder is CUMULATIVE — each rung adds one
+  graded decade slab and the rungs are running sums — like the singular
+  ladder beside it. LANDMINE (gen 107, user-reported): a rung that
+  re-integrates the whole `[1, 10^k]` span grades its slabs relative to
+  that span, so at the `10^7` rung the slab nearest the finite bound is
+  ten units wide, and any integrand with a feature of scale one there
+  (`1/(1+x^4)`, `\ln^2 x/(1+x^4)`, `x e^{-x^2}`) fails the leg's own
+  Richardson bar — "did not converge" on a benign, smoothly decaying
+  tail. The ladder had been measured only on tails smooth at the scale of
+  the whole interval (`\cosh`, `x^{s-1}/(1+x)`). Both copies (the value in
+  `_truncation_ladder_value`, the door's check in `numeric_improper_check`)
+  must stay parallel.
+- A definedness witness is DIRECTIONAL for a substitution. `equal?` reads a
+  point where exactly one side is defined as a difference, which is right
+  for a general equality and WRONG for `integrate_substitute`'s identity
+  `g(u(x))u'(x) = f(x)`: that is a claim about where `f` lives, and a
+  reconstruction that happens to extend further (`\ln^2(x^4)` against
+  `\ln^2 x`) refused every correct even-power substitution on a `\ln`
+  integrand (live, three times, Codex). The door now asks `equal?` the
+  one-directional question (`on_domain_of`, internal, not a tactic
+  argument) and takes `--assuming` for a region where `u` is not invertible
+  (`(x^4)^{3/4}` is `|x|^3`). `rewrite_as`/`integrate_rewrite` keep the
+  symmetric verdict on purpose (item 40's domain-widening question).
 - A `disagree` verdict needs evidence too. It is a positive claim that two
   expressions differ and it bars the step from the ledger permanently, so
   `numeric_spot_check` first measures its own noise at the sample point

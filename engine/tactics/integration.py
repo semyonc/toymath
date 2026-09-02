@@ -19,7 +19,7 @@ from primitives import (
     numeric_known_integral_check,
 )
 from tactics.core import (
-    equal_exprs, substitute, _merge_checks,
+    equal_exprs, substitute, _merge_checks, _assumption_records,
 )
 from tactics.differentiation import (
     _d_mul, _d_add, _d_neg, differentiate, _derivative_check,
@@ -893,14 +893,33 @@ def integrate_by_parts_close(expr, var, u, dv, remaining):
     return rec
 
 
-def integrate_substitute(expr, var, u_expr, u_var, new_integrand):
+def integrate_substitute(expr, var, u_expr, u_var, new_integrand,
+                         assuming=None):
     """u-substitution with the agent's choice of u = u_expr and the
     integrand rewritten in u_var. Verifies mechanically that
     new_integrand[u_var := u_expr] * du/dx equals the original integrand,
     then returns \\int new_integrand d u_var. Substitute u_expr back after
-    integrating the transformed integral."""
+    integrating the transformed integral.
+
+    The identity is checked ON THE INTEGRAND'S DOMAIN: a point where the
+    integrand is undefined is outside the claim, not a counterexample,
+    while a point where the integrand is defined and the reconstruction
+    is not still refuses.  Measured (live, Codex): `u = x^4` on
+    `\\ln^2 x/(1+x^4)` — the correct `\\ln^2 u/(64 u^{3/4}(1+u))` was refused
+    three times because `\\ln^2(x^4)` is defined at negative x where
+    `\\ln x` is not, and a symmetric domain-mismatch read that as `no`.
+
+    ``assuming`` states the region the substitution is claimed on
+    (`x > 0` for a `u = x^4` that is not invertible on the whole line,
+    where `(x^4)^{3/4}` is `|x|^3`): the check samples only there and
+    the region is recorded as the step's assumption, never established."""
     args = {'expr': expr, 'var': var, 'u_expr': u_expr, 'u_var': u_var,
             'new_integrand': new_integrand}
+    if assuming is not None:
+        args['assuming'] = assuming
+    assumed, assume_error = _assumption_records(assuming)
+    if assume_error is not None:
+        return _error('integrate_substitute', args, assume_error)
     try:
         sym, notation, integrand_latex = _integrand(expr, var)
         usym, unotation = parse_latex(u_expr)
@@ -945,12 +964,20 @@ def integrate_substitute(expr, var, u_expr, u_var, new_integrand):
         back = new_integrand
     du = du_rec['result']
     reconstructed = _d_mul(_paren(back), _paren(du))
-    eq = equal_exprs(reconstructed, integrand_latex)
+    eq = equal_exprs(reconstructed, integrand_latex, assuming=assuming,
+                     on_domain_of='expr2')
     if not (eq.get('ok') and eq.get('verdict') == 'yes'):
+        detail = f'verdict: {eq.get("verdict", "error")}'
+        if eq.get('counterexample'):
+            detail += f', counterexample {eq["counterexample"]}'
+        if eq.get('reason'):
+            detail += f'; {eq["reason"]}'
         return _error(
             'integrate_substitute', args,
             f'new_integrand[{u_var} := {u_expr}] * du/d{var} does not '
-            f'equal the integrand (verdict: {eq.get("verdict", "error")})')
+            f'equal the integrand on its domain ({detail}); if the '
+            f'substitution is claimed on a region only, state it with '
+            f'assuming (e.g. "{var} > 0")')
     # a leading minus would parse as `\int` minus the rest, not as a
     # negative integrand - parenthesize sums and negatives alike
     body = new_integrand.strip()
@@ -963,6 +990,10 @@ def integrate_substitute(expr, var, u_expr, u_var, new_integrand):
         return _error('integrate_substitute', args,
                       f'internal: unparseable result: {e}')
     rec = _result('integrate_substitute', args, expr, result,
+                  assumptions=[{'text': f'assuming {a["text"]}',
+                                'display': f'assuming ${a["text"]}$',
+                                'constraint': a['constraint']}
+                               for a in assumed] or None,
                   extra={'u': f'{u_var} = {u_expr}', 'du': du,
                          'back_substitute': {'var': u_var, 'value': u_expr}})
     # the substitution identity was verified by equal?; surface it as the
@@ -971,6 +1002,8 @@ def integrate_substitute(expr, var, u_expr, u_var, new_integrand):
              'method': f'substitution identity via equal? ({eq["method"]})'}
     if 'samples' in eq:
         check['samples'] = eq['samples']
+    if eq.get('undefined_points'):
+        check['undefined_points'] = eq['undefined_points']
     rec['check'] = _merge_checks(check,
                                  du_rec.get('check', {'status': 'skipped'}))
     if rec['check'].get('status') == 'agree':

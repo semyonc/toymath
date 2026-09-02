@@ -8403,5 +8403,126 @@ class TestSkippedChecksCannotHideAWrongStep(unittest.TestCase):
         self.assertEqual(exact['check']['status'], 'agree')
 
 
+class TestTailLadderAndSubstitutionDomain(unittest.TestCase):
+    """Externally triggered (gen 107, Langfuse trace fa78250b…): the run
+    on `\\int_0^{\\infty} \\ln^2 x/(1+x^4) dx` had its CORRECT `u = x^4`
+    substitution refused three times, and the oracle could not reach the
+    integral's value at all. Two checker defects, one round."""
+
+    LN2 = '\\frac{\\ln^{2}x}{1+x^{4}}'
+    TRUE = 3 * math.sqrt(2) * math.pi ** 3 / 64
+
+    # ---- the infinite-tail ladder
+
+    def test_the_tail_ladder_resolves_a_feature_of_scale_one(self):
+        # measured before: every one of these raised "quadrature over the
+        # interval did not converge" — the whole-span rung graded its
+        # slabs relative to a 10^7 span, ten units wide at the finite end
+        for latex, finite, true in [
+                (self.LN2, 1.0, 0.0693421313737564),
+                ('\\frac{1}{1+x^{4}}', 1.0, 0.2437477471996805),
+                ('x e^{-x^{2}}', 0.0, 0.5),
+                ('\\frac{\\ln(1+x)}{x^{2}}', 1.0, 2 * math.log(2))]:
+            with self.subTest(latex):
+                fs, fn = P.parse_latex(latex)
+                v = P._truncation_ladder_value(fs, fn, 'x', finite, 1, {})
+                self.assertAlmostEqual(v, true, delta=1e-6)
+
+    def test_the_users_integral_is_within_the_oracle_reach(self):
+        # measured before: `_improper_value` raised on this integrand
+        fs, fn = P.parse_latex(self.LN2)
+        v = P._improper_value(fs, fn, 'x', 0.0, 1, {})
+        self.assertAlmostEqual(v, self.TRUE, delta=1e-6)
+
+    def test_the_improper_door_check_decides_a_benign_tail(self):
+        expr = '\\int_{1}^{\\infty} \\frac{\\ln^{2} x}{1+x^{4}} dx'
+        good = P.numeric_improper_check(expr, 'x', 'upper', '0.0693421313737564',
+                                        kind='infinite')
+        self.assertEqual(good['status'], 'agree', good)
+        bad = P.numeric_improper_check(expr, 'x', 'upper', '0.07',
+                                       kind='infinite')
+        self.assertEqual(bad['status'], 'disagree', bad)
+
+    def test_tails_that_converged_before_are_now_within_1e6(self):
+        # the old ladder put x^{-0.5}/(1+x) from 1 at 1.3e-6 from pi/2; the
+        # cumulative one is 100-1000x closer on every tail that converged
+        for latex, finite, true in [
+                ('\\frac{1}{\\cosh x}', 0.0, math.pi / 2),
+                ('e^{-x}', 0.0, 1.0),
+                ('\\frac{1}{1+x^{2}}', 0.0, math.pi / 2),
+                ('\\frac{x^{-0.5}}{1+x}', 1.0, math.pi / 2)]:
+            with self.subTest(latex):
+                fs, fn = P.parse_latex(latex)
+                v = P._truncation_ladder_value(fs, fn, 'x', finite, 1, {})
+                self.assertAlmostEqual(v, true, delta=1e-6)
+
+    # ---- the substitution door checks on the integrand's domain
+
+    def test_the_traced_substitution_is_admitted(self):
+        # the model's exact arguments, refused three times live with
+        # "verdict: no": \\ln^2(x^4) is defined at negative x, \\ln x is not
+        rec = Integration.integrate_substitute(
+            self.LN2, 'x', 'x^{4}', 'u',
+            '\\frac{\\ln^{2}u}{64u^{3/4}(1+u)}')
+        self.assertTrue(rec['ok'], rec)
+        self.assertEqual(rec['check']['status'], 'agree')
+        self.assertIn('on the domain of the right side', rec['check']['method'])
+        self.assertEqual(rec['assumptions'], [])
+
+    def test_a_wrong_substitution_is_still_refused(self):
+        rec = Integration.integrate_substitute(
+            self.LN2, 'x', 'x^{4}', 'u',
+            '\\frac{\\ln^{2}u}{16u^{3/4}(1+u)}')
+        self.assertFalse(rec['ok'], rec)
+        self.assertIn('does not equal the integrand on its domain',
+                      rec['error'])
+        self.assertIn('counterexample', rec['error'])
+
+    def test_a_region_only_substitution_needs_assuming(self):
+        # (x^4)^{3/4} is |x|^3: the reconstruction flips sign at x < 0
+        # where the integrand IS defined, so the claim needs its region
+        args = ('\\frac{1}{1+x^{4}}', 'x', 'x^{4}', 'u',
+                '\\frac{u^{-3/4}}{4(1+u)}')
+        bare = Integration.integrate_substitute(*args)
+        self.assertFalse(bare['ok'], bare)
+        self.assertIn('assuming', bare['error'])
+        stated = Integration.integrate_substitute(*args, assuming='x > 0')
+        self.assertTrue(stated['ok'], stated)
+        self.assertEqual(stated['check']['status'], 'agree')
+        self.assertEqual([a['text'] for a in stated['assumptions']],
+                         ['assuming x \\gt 0'])
+        self.assertEqual(stated['args']['assuming'], 'x > 0')
+
+    def test_a_reconstruction_narrower_than_the_integrand_is_refused(self):
+        # u = ln x on \\int x dx: e^{2u} du/dx = x only where x > 0, and the
+        # integrand lives on the whole line — refused without the region
+        bare = Integration.integrate_substitute('x', 'x', '\\ln x', 'u',
+                                                'e^{2u}')
+        self.assertFalse(bare['ok'], bare)
+        stated = Integration.integrate_substitute('x', 'x', '\\ln x', 'u',
+                                                  'e^{2u}', assuming='x > 0')
+        self.assertTrue(stated['ok'], stated)
+
+    def test_the_general_equality_keeps_its_symmetric_verdict(self):
+        back = ('\\frac{\\ln^{2}(x^{4})}{64 (x^{4})^{3/4} (1+x^{4})} '
+                '\\cdot 4x^{3}')
+        plain = Core.equal_exprs(back, self.LN2)
+        self.assertEqual(plain['verdict'], 'no')
+        directed = Core.equal_exprs(back, self.LN2, on_domain_of='expr2')
+        self.assertEqual(directed['verdict'], 'yes', directed)
+        self.assertIn('on the domain of the right side', directed['method'])
+        # the other direction still witnesses: the right side is defined
+        # where the left is not
+        reverse = Core.equal_exprs(self.LN2, back, on_domain_of='expr2')
+        self.assertEqual(reverse['verdict'], 'no', reverse)
+
+    def test_the_registry_exposes_the_region_argument(self):
+        import tactic_registry
+        spec = tactic_registry.describe('integrate_substitute')
+        names = [a.name for a in spec.arguments]
+        self.assertEqual(names[-1], 'assuming')
+        self.assertIsNone(spec.arguments[-1].default)
+
+
 if __name__ == '__main__':
     unittest.main()

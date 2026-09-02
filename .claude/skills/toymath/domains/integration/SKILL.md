@@ -34,7 +34,11 @@ chain that lets the cell accept your final value.
    original. The new integrand is an expression in the new variable ONLY -
    never append the differential (propose `\cos(u)`, not `\cos(u) du`).
    After the u-space integral closes, map back with core `substitute`
-   (u := the expression in x).
+   (u := the expression in x). The identity is checked on the integrand's
+   own domain, so a `u = x^4` on a `\ln x` integrand passes as written;
+   when `u` is not invertible on the whole line and the reconstruction
+   differs off the region (`(x^4)^{3/4}` is `|x|^3`), state the region
+   with `--assuming "x > 0"` — it is recorded as the step's assumption.
 3. Use `integrate_by_parts` for one proposed `u·dv` split. Continue from its
    `remaining_integral` handle, then CLOSE the split with
    `integrate_by_parts_close` once that remaining integral has a value —
@@ -201,7 +205,13 @@ divergence. A singularity strictly INSIDE the interval and two
 INFINITE ends still have no closing tactic; use the open outcome
 there. An integral improper at both ends in the singular-plus-infinite
 way (`\int_0^{+\infty} \frac{\ln(1+x)}{x^n} dx`) closes through the
-definite by-parts route below when its pieces exist.
+definite by-parts route below when its pieces exist. A logarithmic
+moment with no elementary antiderivative
+(`\int_0^{+\infty} \frac{\ln^2 x}{1+x^4} dx`) has no closing route
+today: its value comes from differentiating a named parametric fact
+under the integral sign, which is not in the tactic set — record the
+substitution that exposes the parameter and use the open outcome,
+naming that missing move.
 
 ## By parts over the whole interval (parameterized/improper integrals)
 

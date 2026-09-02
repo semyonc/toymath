@@ -1094,7 +1094,11 @@ TACTICS = (
                (E, V, _arg('u_expr', 'U_EXPR', 'u as an expression'),
                 _arg('u_var', 'U_VAR', 'new variable name'),
                 _arg('new_integrand', 'NEW_INTEGRAND',
-                     'integrand expressed in the new variable'))),
+                     'integrand expressed in the new variable'),
+                _arg('assuming', 'ASSUMING',
+                     'region the substitution is claimed on, e.g. '
+                     '"x > 0" when u is not invertible on the whole line',
+                     default=None, option='--assuming'))),
     TacticSpec('integrate_rewrite', 'integrate_rewrite', 'integration',
                'replace an integrand by a mechanically equal proposal',
                integration.integrate_rewrite,

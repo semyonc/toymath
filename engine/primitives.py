@@ -709,16 +709,33 @@ def _ladder_value(vals):
 
 def _truncation_ladder_value(fs, fn, ivar, finite, sign, env, rungs=7):
     """The definitional value of an integral with one infinite bound:
-    graded quadrature to truncation points growing by decades away from
-    the finite bound, iterated Aitken over the rungs (seven decades —
+    truncation points growing by decades away from the finite bound,
+    each rung adding ONE graded slab (the previous truncation point to
+    the next), iterated Aitken over the running sums (seven decades —
     slow power-law tails like x^{-1.2} need the depth).  Raises
     EvalError when no finite value is in evidence; callers treat that
-    as oracle ignorance, never as evidence."""
+    as oracle ignorance, never as evidence.
+
+    Cumulative on purpose, like the singular ladder beside it.  Each
+    rung used to re-integrate the WHOLE span from the finite bound, and
+    graded quadrature grades its slabs relative to that span, so at the
+    10^7 rung the slab nearest the finite bound was ten units wide — too
+    coarse for any integrand with a feature of scale one there, and the
+    leg's own Richardson bar then refused it.  Measured: `1/(1+x^4)` and
+    `\\ln^2 x/(1+x^4)` from 1, `x e^{-x^2}` and `\\ln(1+x)/x^2` all raised
+    "did not converge" on benign tails, while the same tails summed
+    decade by decade settle to 1e-9; the tails that did converge before
+    now come out 100-1000x closer to the true value."""
     scale = max(1.0, abs(finite))
+    edges = [finite] + [scale * 10.0 ** k for k in range(1, rungs + 1)]
     vals = []
-    for t in [scale * 10.0 ** k for k in range(1, rungs + 1)]:
-        lo, hi = (finite, t) if sign > 0 else (-t, finite)
-        vals.append(_graded_quadrature(fs, fn, ivar, lo, hi, env))
+    run = 0.0
+    for lo, hi in zip(edges, edges[1:]):
+        if sign > 0:
+            run += _graded_quadrature(fs, fn, ivar, lo, hi, env)
+        else:
+            run += _graded_quadrature(fs, fn, ivar, -hi, -lo, env)
+        vals.append(run)
     return _ladder_value(vals)
 
 
@@ -2380,7 +2397,7 @@ def _sample_budget(samples, guards):
 
 
 def numeric_spot_check(latex1, latex2, assumptions=None, samples=12,
-                       seed=20260705, tol=1e-6):
+                       seed=20260705, tol=1e-6, on_domain_of=None):
     """Independently check latex1 == latex2 at random sample points.
     Returns {'status': 'agree'|'disagree'|'domain-differs'|'skipped', ...}.
     A point where exactly one side is defined is a definedness witness:
@@ -2388,7 +2405,19 @@ def numeric_spot_check(latex1, latex2, assumptions=None, samples=12,
     ('domain-differs'). Points outside both domains are skipped but
     counted ('undefined_points'), so an 'agree' restricted to a common
     domain says so. Respects recorded assumptions: sample points
-    violating them are skipped."""
+    violating them are skipped.
+
+    ``on_domain_of`` ('lhs'/'expr1' or 'rhs'/'expr2') makes the question
+    one-directional: a point where the NAMED side is undefined lies
+    outside the claim and is counted with the undefined points instead
+    of witnessing a difference, while a point where the named side is
+    defined and the other is not still witnesses.  The result then
+    carries ``decided_on`` naming that side.  For a substitution door
+    the integrand is the named side: the identity need only hold where
+    the integrand lives, and a reconstruction that happens to extend
+    further (`\\ln^2(x^4)` against `\\ln^2 x`) is not thereby wrong."""
+    named = {'lhs': 'lhs', 'expr1': 'lhs', 'rhs': 'rhs',
+             'expr2': 'rhs'}.get(on_domain_of)
     try:
         s1, n1 = parse_latex(latex1)
         s2, n2 = parse_latex(latex2)
@@ -2421,6 +2450,11 @@ def numeric_spot_check(latex1, latex2, assumptions=None, samples=12,
         if 'oracle' in (k1, k2):
             continue
         if k1 == 'domain' and k2 == 'domain':
+            undefined_both += 1
+            continue
+        if (named == 'lhs' and k1 == 'domain') \
+                or (named == 'rhs' and k2 == 'domain'):
+            # the named side is undefined here: outside the claim
             undefined_both += 1
             continue
         if k1 == 'domain' or k2 == 'domain':
@@ -2472,6 +2506,9 @@ def numeric_spot_check(latex1, latex2, assumptions=None, samples=12,
         # integer domain in the record and so does this.
         result['sampled_domain'] = 'integer'
         result['integral_symbols'] = sorted(integral)
+    if named:
+        result['decided_on'] = 'the left side' if named == 'lhs' \
+            else 'the right side'
     if undefined_both:
         result['undefined_points'] = undefined_both
     if unresolved:
@@ -2877,18 +2914,29 @@ def numeric_improper_check(expr, var, side, result, samples=4,
 
     def infinite_ladder(env):
         """(rung values, accumulated quadrature error, None) — each rung
-        a full graded quadrature to a decade-farther truncation point."""
+        adding ONE graded slab, from the previous truncation point to the
+        next decade-farther one, running sums as the rungs.  Cumulative
+        like the singular ladder above and like `_truncation_ladder_value`:
+        a full re-quadrature per rung graded its slabs relative to the
+        whole span, which left the slab nearest the finite bound ten units
+        wide at the 10^7 rung and refused benign tails (measured:
+        `\\ln^2 x/(1+x^4)`, `1/(1+x^4)`, `x e^{-x^2}`)."""
         vals = []
         err = 0.0
+        total = 0.0
+        finite = a if side == 'upper' else b
+        prev = finite
         for t in ladder_ts:
-            lo, hi = (a, t) if side == 'upper' else (-t, b)
+            lo, hi = (prev, t) if side == 'upper' else (-t, -prev)
             try:
                 value = _graded_quadrature(fs, fn, var, lo, hi, env)
             except (EvalError, ValueError, ZeroDivisionError,
                     OverflowError):
                 return None, None, None
-            vals.append(value)
+            total += value
+            vals.append(total)
             err += 1e-6 * max(1.0, abs(value))
+            prev = t
         return vals, err, None
 
     rng = random.Random(seed)

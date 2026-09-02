@@ -468,7 +468,9 @@ writer, comparer, and replicator landmines.
   inside at a singular bound; at ±infinity for an infinite one). The
   definitional reading and half-open continuity are recorded, not
   proved; the independent leg re-integrates the integrand over a
-  graded truncation ladder and extrapolates, refusing only past its
+  graded truncation ladder — cumulative decade slabs, each rung adding
+  one graded slab, so a feature of scale one near the finite bound stays
+  resolved at deep rungs — and extrapolates, refusing only past its
   own measured residual, with genuinely-huge growth saturating to
   infinity inside the quadrature so an exponentially decaying
   integrand stays evaluable at deep truncation points. A ladder that
