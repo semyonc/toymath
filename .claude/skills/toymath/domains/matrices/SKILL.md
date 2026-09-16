@@ -1,7 +1,7 @@
 ---
 name: toymath-matrices
 key: matrices
-description: Cell-wise arithmetic tactics for literal matrices - addition, scalar multiples, ordered products, transpose, and 2x2 determinants.
+description: Cell-wise tactics for literal matrices - addition, scalar multiples, ordered products, transpose, 2x2 determinants.
 ---
 
 # Matrices and vectors

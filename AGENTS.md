@@ -116,6 +116,19 @@ Two layers coexist:
   guard is deliberately not a hiding place: measured separation is 0.8 for
   that false accusation against 10^12 and up for genuine differences,
   including one corrupted coefficient inside a degree-16 expansion.
+- A **decision record** (`decide`, core skill; `engine/decisions.py`) is
+  the agent's stated intent for the moves that follow, and COVERAGE is what
+  the ledger established under it, computed from the records by the readers
+  designation already uses and rendered beside every decision (*supported by
+  s4–s6* / *proposed*). Annotation, never authority: the `decision` tag on a
+  step sits outside the step hash, replay validates a decision's own hash and
+  then consults it for nothing, and admission, provenance, designation and
+  branch topology never read it. Do not let a verdict, a gate or a
+  provenance walk ever depend on it. LANDMINE: the core skill's rendered
+  text IS the always-on prompt, pinned to the byte by `unittests_prewarm`
+  and capped below 10,000 characters with the tool schemas — a tactic added
+  to core, or a sentence added to its SKILL.md, must be paid for by trimming
+  wording elsewhere (never by dropping a measured rule).
 - Never mutate an input notation; build results into fresh/cloned ones.
 - Say "mechanically checked", never "proved".
 - Skill Markdown guides tactic choice; it never grants execution authority.

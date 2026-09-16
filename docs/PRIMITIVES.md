@@ -193,6 +193,16 @@ The ledger provides:
 - structured exploration markers that name an earlier transforming step and
   explain why the agent resumed there, plus a presentation-only edge to the
   next transforming step in the same goal;
+- decision records (`decide` in the core skill): the agent's stated intent
+  for the moves that follow — its own words, an optional target sub-object,
+  an optional declared `produces`, optional earlier decisions it builds on.
+  Every later step carries the current decision's id as a tag outside the
+  step hash. Coverage — what the steps under a decision actually
+  established, computed from the records by the same readers designation
+  uses — is rendered beside every decision (*supported by s4–s6* or
+  *proposed*), so an intent no step covers never reads as checked. Replay
+  validates a decision's shape and hash and then consults it for nothing;
+  admission, provenance, designation and branch topology never read it;
 - replay-validated final-result selections, stored separately from steps so
   selecting an earlier result remains visible after a session is reopened;
 - a replay-validated run-level open outcome (`set_open` in `do!`, `open` in

@@ -2734,3 +2734,11 @@ def equal_exprs(expr1, expr2, assuming=None, on_domain_of=None):
         return rec
     return {'ok': True, 'op': 'equal', 'args': args, 'verdict': 'unknown',
             'method': 'none', 'reason': check.get('reason')}
+
+
+def decide(intent, target=None, produces=None, consumes=None):
+    """A decision record: the agent's stated intent for the moves that
+    follow (see `decisions.py`). Not a transformation — it is recorded by
+    the session or CLI handler, never checked, never provenance."""
+    import decisions
+    return decisions.decide_record(intent, target, produces, consumes)

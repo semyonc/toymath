@@ -26,8 +26,12 @@ def emit(obj, pretty=False):
 def with_session(result, session_path, goal=None):
     if session_path and result.get('ok') and result['op'] in TRANSFORMING_OPS:
         ledger = Ledger(session_path)
+        # filed under the session's most recent decision, as a do! run
+        # files its steps under the current one (annotation only)
+        decision = next((s['id'] for s in reversed(ledger.steps)
+                         if s.get('op') == 'decision'), None)
         try:
-            step = ledger.record(result, goal=goal)
+            step = ledger.record(result, goal=goal, decision=decision)
         except ValueError as exc:
             refused = dict(result)
             refused['ok'] = False

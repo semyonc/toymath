@@ -690,8 +690,11 @@ class TestStageBoundary(unittest.TestCase):
         payload = len(prompt) + sum(
             len(json.dumps(tool.params_json_schema, sort_keys=True))
             + len(tool.description or '') for tool in tools)
-        self.assertEqual(len(prompt), 6891)
-        self.assertEqual(payload, 9961)
+        # gen 108/109 (2026-09-16): the core skill gained the `decide`
+        # tactic and a Decisions section, paid for by tightening three
+        # existing rules (same rules, fewer words); re-pinned here
+        self.assertEqual(len(prompt), 6901)
+        self.assertEqual(payload, 9971)
         self.assertLess(payload, 10000)
 
     def test_the_stage_does_not_spend_the_executors_tool_budget(self):

@@ -1,7 +1,7 @@
 ---
 name: toymath-limits
 key: limits
-description: Limits by verified rewrite, continuity, tables, l'Hopital, linearity, assembly, squeeze, and one-sided combination.
+description: Limits by verified rewrite, continuity, tables, l'Hopital, linearity, assembly, squeeze, one-sided combination.
 ---
 
 # Limits

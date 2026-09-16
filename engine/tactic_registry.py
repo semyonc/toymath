@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 import primitives
 from tactics import core
+import decisions
 from tactics import differentiation
 from tactics import equations
 from tactics import finite_operators
@@ -949,6 +950,25 @@ TACTICS = (
     TacticSpec('lemmas', 'lemmas', 'core',
                'list registered rewrite lemmas', core.list_lemmas,
                transforming=False),
+    TacticSpec('decide', 'decision', 'core',
+               'state what the next moves are for and why, in your own '
+               'words',
+               core.decide,
+               (_arg('intent', 'INTENT',
+                     'one or two sentences: which sub-object the next moves '
+                     'act on and why'),
+                _arg('target', 'TARGET',
+                     'LaTeX of the sub-object this stage acts on',
+                     default=None, option='--target'),
+                _arg('produces', 'PRODUCES',
+                     'LaTeX of what this stage hands on when it succeeds',
+                     default=None, option='--produces'),
+                _arg('consumes', 'CONSUMES',
+                     'earlier decision ids this builds on, comma-separated',
+                     default=None, option='--consumes')),
+               transforming=False,
+               agent_handler=decisions.agent_decide,
+               cli_handler=decisions.cli_decide),
 
     TacticSpec('diff', 'differentiate', 'differentiation',
                'differentiate with respect to a variable (a '

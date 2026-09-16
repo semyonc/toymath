@@ -138,9 +138,8 @@ def catalog_markdown(root=SKILL_ROOT, include_core=False):
         lines.append(f"- `{record['name']}` — {record['description']}")
     lines.extend([
         '',
-        'Call `load_skill` with the exact backticked subject before using a '
-        'tactic from that domain. Load another subject later when the '
-        'derivation crosses domains.',
+        'Call `load_skill` with the exact backticked subject before using its '
+        'tactics; load another when the derivation crosses domains.',
     ])
     return '\n'.join(lines)
 

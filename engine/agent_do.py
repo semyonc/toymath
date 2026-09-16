@@ -32,6 +32,7 @@ import primitives
 import stop_nudge
 import strategy_routes
 import tactic_registry
+import decisions
 import tactic_skills
 from agent_backends import base as agent_base
 from agent_backends.base import (AgentBudget, AgentRequest, CancellationToken,
@@ -74,11 +75,11 @@ class SessionClosed(ValueError):
 
 _TOOL_PREAMBLE = """## Invocation inside do!
 
-The compact core tactic skill is already present. For a subject workflow,
-call `load_skill` before attempting one of its tactics. The loaded skill gives
-the exact interface. Call `run_tactic` with a tactic name and an ordered list
-of string arguments. Successful transformations are appended to the notebook
-ledger and rendered immediately.
+The core tactic skill is already loaded. For a subject workflow, call
+`load_skill` first; the loaded skill gives the exact interface. Call
+`run_tactic` with a tactic name and an ordered list of string arguments.
+Successful transformations land in the notebook ledger and render
+immediately.
 """
 
 _DO_RULES = """
@@ -86,8 +87,8 @@ _DO_RULES = """
 
 - Work strictly step by step: plan the next move, call the tool, read the
   record, and feed its result verbatim into the next call.
-- Load only the subject skills needed for this derivation. If the work crosses
-  domains, load the next skill when the boundary is reached.
+- Load only the subject skills this derivation needs, each when its
+  boundary is reached.
 - When the goal is reached, call set_result once with an established ledger
   value, then stop calling tools and answer in one short sentence. A detached
   value after transforming steps is refused; query-only values are explicitly
@@ -300,6 +301,13 @@ class DoSession(object):
         self._activity = 0
         self._last_refusal = 0
         self._last_progress = 0
+        #: the decision record the next steps serve, or None. Set by
+        #: `decide`, read only to TAG later records; never consulted by
+        #: admission, designation or replay (see `decisions.py`).
+        self.current_decision = None
+        #: refused calls counted under each decision — run metadata for the
+        #: coverage line, never ledger content
+        self._decision_refusals = {}
         self.current_goal = None
         self.chain_goal = None
         #: a bare cell's one formula, when it has exactly one. Read ONLY by
@@ -453,7 +461,8 @@ class DoSession(object):
                     return refused
                 try:
                     step = self.ledger.record(
-                        result, goal=self.current_goal, run=self.run)
+                        result, goal=self.current_goal, run=self.run,
+                        decision=self.current_decision)
                 except ValueError as exc:
                     refused = dict(result)
                     refused['ok'] = False
@@ -485,6 +494,10 @@ class DoSession(object):
         with self._lock:
             self._activity += 1
             self._last_refusal = self._activity
+            if self.current_decision is not None:
+                self._decision_refusals[self.current_decision] = (
+                    self._decision_refusals.get(self.current_decision, 0)
+                    + 1)
 
     def refusal_in_the_way(self):
         """True when a refused move stands between the work and the stop.
@@ -595,14 +608,27 @@ class DoSession(object):
                     # agent meant a plain comment, not a second marker
                     # (markers do not stack); live agents hit this shape
                     step = self.ledger.record_comment(
-                        text, goal=self.current_goal, run=self.run)
+                        text, goal=self.current_goal, run=self.run,
+                        decision=self.current_decision)
                 else:
                     step = self.ledger.record_branch(
                         from_step, text, goal=self.current_goal,
-                        run=self.run)
+                        run=self.run, decision=self.current_decision)
             else:
                 step = self.ledger.record_comment(
-                    text, goal=self.current_goal, run=self.run)
+                    text, goal=self.current_goal, run=self.run,
+                    decision=self.current_decision)
+            if self.on_step is not None:
+                self.on_step(step)
+        return step
+
+    def decide(self, args):
+        """Open a decision: record the agent's stated intent and tag the
+        steps that follow with it. Annotation only — see `decisions.py`."""
+        with self._mutate():
+            step = self.ledger.record_decision(
+                args, goal=self.current_goal, run=self.run)
+            self.current_decision = step['id']
             if self.on_step is not None:
                 self.on_step(step)
         return step
@@ -1673,6 +1699,16 @@ def finalize_session(session, outcome, max_turns=None):
            # metadata beside the route metadata, and read the same way: it
            # gates nothing and appears in no step.
            'stop_nudge': session.nudge_metadata(),
+           # the agent's stated decisions and what the ledger established
+           # under each: displayed evidence computed from the records, never
+           # authority (see `decisions.py`)
+           'decisions': decisions.coverage(
+               session.ledger, run=session.run, spine=topology['spine'],
+               refusals=session._decision_refusals,
+               outcome=('open' if session.open_selection is not None
+                        else 'result' if final else None),
+               open_reason=((session.open_selection or {}).get('provenance')
+                            or {}).get('reason')),
            'summary': None}
     if outcome.cancelled:
         return _finalize_cancelled(out, outcome, final, provenance)

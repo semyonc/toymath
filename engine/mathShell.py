@@ -2,6 +2,9 @@
 
 import base64
 import html as _html
+import os
+import time as _time
+import uuid as _uuid
 import inspect
 import re
 
@@ -216,6 +219,10 @@ class MathShell(object):
         self.show_quotes = False
         # notebook-wide derivation ledger fed by do! cells
         self.ledger = Ledger()
+        # one file per kernel when TOYMATH_LEDGER_DIR opts into persistence
+        self.ledger_filename = (
+            'ledger-' + _time.strftime('%Y%m%d-%H%M%S')
+            + '-' + _uuid.uuid4().hex[:6] + '.json')
         # Agent routing is notebook-local: backend!/model! change this shell
         # without mutating process-wide environment variables or other
         # kernels.
@@ -690,6 +697,21 @@ class MathShell(object):
             return (f"<div class=\"tex2jax_ignore\" style=\"color:#666\">"
                     f"<code>{step['id']}</code> "
                     f"<em>{_html.escape(step['args']['text'])}</em></div>")
+        if step['op'] == 'decision':
+            # the agent's stated intent for the moves that follow; what
+            # those moves established is rendered at the end of the run
+            args = step['args']
+            extra = ''
+            if args.get('target'):
+                extra += f' &mdash; target ${_display_latex(args["target"])}$'
+            if args.get('produces'):
+                extra += (f' &mdash; produces '
+                          f'${_display_latex(args["produces"])}$')
+            return (f'<div style="color:#35528c">'
+                    f'<span class="tex2jax_ignore"><code>{step["id"]}</code> '
+                    f'<strong>decision</strong> &mdash; '
+                    f'<em>{_html.escape(args["intent"])}</em></span>'
+                    f'{extra}</div>')
         if step['op'] == 'branch':
             # Exploration topology is annotation, not checked mathematics.
             # The later presentation generation will fold dead branches; for
@@ -860,6 +882,64 @@ class MathShell(object):
                 'from the selected ledger spine</span></div>'
                 '<table style="border-collapse:collapse">'
                 + header + ''.join(rows) + '</table>')
+
+    @staticmethod
+    def render_do_decisions(entries):
+        """The run's decisions with what the ledger established under
+        each — displayed evidence, computed from the records. A decision
+        no step covers reads as the agent's proposal, never as checked."""
+        import decisions as decisions_mod
+        if not entries:
+            return None
+        colors = {'supported': '#176b2c', 'partly unchecked': '#b65c00',
+                  'proposed': '#b65c00'}
+        parts = ['<div style="margin-top:4px"><strong>decisions</strong> '
+                 '<span style="color:#888">&mdash; what the agent said it '
+                 'was doing, and what the ledger established under each'
+                 '</span></div>']
+        for e in entries:
+            badge = _html.escape(decisions_mod.badge(e))
+            color = colors.get(e['verdict'], '#888')
+            head = (f'<div style="margin:4px 0 0 0;padding-left:8px;'
+                    f'border-left:3px solid {color}">'
+                    f'<span class="tex2jax_ignore"><code>{e["id"]}</code> '
+                    f'<em>{_html.escape(e["intent"])}</em></span>')
+            if e.get('target'):
+                head += f' <span style="color:#888">target</span> ' \
+                        f'${_display_latex(e["target"])}$'
+            if e.get('produces'):
+                head += f' <span style="color:#888">produces</span> ' \
+                        f'${_display_latex(e["produces"])}$'
+            head += (f'<div class="tex2jax_ignore" style="color:{color};'
+                     f'font-size:90%">{badge}</div>')
+            for seg in e.get('segments') or []:
+                ids = seg['ids'][0] + (f'&ndash;{seg["ids"][-1]}'
+                                       if len(seg['ids']) > 1 else '')
+                head += (f'<div style="margin-left:1.5em">'
+                         f'${_display_latex(seg["from"])} '
+                         f'\\;\\Longrightarrow\\; '
+                         f'{_display_latex(seg["to"])}$ '
+                         f'<span style="color:#888;font-size:85%">'
+                         f'({ids})</span></div>')
+            if e.get('assumptions'):
+                head += ('<div style="margin-left:1.5em;color:#888;'
+                         'font-size:90%">under: '
+                         + '; '.join(f'${_display_latex(a)}$'
+                                     for a in e['assumptions'])
+                         + '</div>')
+            tail = []
+            if e.get('refused'):
+                tail.append(f'{e["refused"]} refused call'
+                            f'{"s" if e["refused"] != 1 else ""}')
+            if e.get('status') == 'left open':
+                tail.append('left open' + (f': {_html.escape(e["reason"])}'
+                                           if e.get('reason') else ''))
+            if tail:
+                head += (f'<div class="tex2jax_ignore" style="margin-left:'
+                         f'1.5em;color:#888;font-size:90%">'
+                         f'{" &middot; ".join(tail)}</div>')
+            parts.append(head + '</div>')
+        return ''.join(parts)
 
     @staticmethod
     def _figure_html(figure):
@@ -1042,6 +1122,21 @@ class MathShell(object):
             f'</strong> &mdash; {kept}. This cell designates no result and '
             'is not available to <code>[[n]]</code>.</div>'))
 
+    def _autosave_ledger(self):
+        """Opt-in persistence of the notebook ledger after each agent run:
+        `TOYMATH_LEDGER_DIR` names a directory and every run rewrites this
+        kernel's file there. Off by default; a failure is a notice, never
+        a failed cell (the ledger in memory is untouched)."""
+        directory = os.environ.get('TOYMATH_LEDGER_DIR')
+        if not directory:
+            return
+        try:
+            os.makedirs(directory, exist_ok=True)
+            self.ledger.save(os.path.join(directory, self.ledger_filename))
+        except Exception as exc:
+            display(HTML('<div style="color:#b65c00">ledger not saved: '
+                         + _html.escape(str(exc)) + '</div>'))
+
     @classmethod
     def _do_partial_result(cls, res):
         """A verified value the run reached before it was stopped. Shown as
@@ -1111,9 +1206,13 @@ class MathShell(object):
                 'missing.</div>'))
         for claim in res.get('claims', []):
             display(HTML(self.render_do_claim(claim)))
+        decisions_html = self.render_do_decisions(res.get('decisions'))
+        if decisions_html:
+            display(HTML(decisions_html))
         if chain:
             display(HTML(chain))
         self._show_run_figures(res)
+        self._autosave_ledger()
         self._show_run_narrative(res)
         self._show_run_premises(res)
         self._show_assumptions(res['assumptions'])

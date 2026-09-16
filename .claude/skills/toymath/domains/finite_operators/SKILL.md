@@ -1,7 +1,7 @@
 ---
 name: toymath-finite-operators
 key: finite_operators
-description: Finite sums/products, honest ellipsis interpretation, summand rewrite, telescoping, checked closed forms, and infinite series as partial-sum limits.
+description: Finite sums and products - ellipsis reading, summand rewrite, telescoping, checked closed forms, series as partial-sum limits.
 ---
 
 # Finite sums and products

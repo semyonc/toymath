@@ -33,24 +33,22 @@ Subject workflows live under `domains/*/SKILL.md`. Read only the relevant one.
 
 - Use `apply` plus `expand` to solve equations one visible move at a time.
 - Use `collect` before dividing by a symbolic coefficient.
-- Moving an inequality by a symbolic factor needs that factor's sign: state the
-  case as `assuming` ("a > 0", strict only), then record the opposite case as
-  its own step. Each step is checked only where its own hypothesis holds: when
-  the cases end differently, load the equations skill and assemble their union
-  with cases_assemble; use the open outcome only when no union can be recorded.
+- Moving an inequality by a symbolic factor needs its sign: state the case as
+  `assuming` ("a > 0", strict only), then record the opposite case as its own
+  step; each is checked only under its hypothesis. When the cases end
+  differently, load the equations skill and assemble their union with
+  cases_assemble; open only when no union can be recorded.
 - `equal` takes `assuming` too: after a domain-mismatch `no`, ask again on the
-  restricted domain. A verdict that needed the restriction carries it and is
-  not an unconditional yes.
+  restricted domain; a verdict that needed it carries it and is not
+  unconditional.
 - Use `substitute` plus `evaluate` to check candidate solutions.
-- Use `rewrite` only with a registered lemma; use `lemmas` to discover names.
-  When several subterms match, the first match is rewritten; pass `at` (the
-  target subterm's LaTeX, or a 1-based match index) to pick a different one.
-  A refusal lists the available positions.
-- Use the two named factoring tactics instead of asking for a general factor.
-- Load the `equations` skill when a workflow needs a complete rational root
-  result for a quadratic, or when the answer is several statements at once —
-  a system solved for two variables, "find A, B and C"; a run that ends by
-  selecting one of them has answered part of the question.
+- Use `rewrite` only with a registered lemma (`lemmas` lists names). The
+  first matching subterm is rewritten; pass `at` (the subterm's LaTeX or a
+  1-based match index) to pick another; a refusal lists the positions.
+- Use the two named factoring tactics.
+- Load the `equations` skill for a quadratic's complete rational roots, or
+  when the answer is several statements at once (a system in two variables,
+  "find A, B and C"): selecting one of them answers part of the question.
 - Use `equal` for a query; `unknown` is not verification.
 - There is deliberately no `solve`, `simplify`, or general `factor` tactic.
 
@@ -58,12 +56,19 @@ For CLI proofs, record a relation with `claim`, pass `--goal cN` to every
 transforming tactic, then `conclude` with the ordered closing step ids. Replay
 the session at the end.
 
+## Decisions
+
+- `decide` opens a decision: your own words on which sub-object the next
+  moves act on and why. Later steps are filed under it and the notebook
+  shows what they established (*supported by s4–s6* or *proposed*).
+  Annotation, never provenance; one per stage, not per tactic call.
+
 ## Trust rules
 
 - A transforming record has `{ok, op, args, input, result, assumptions, check}`.
-- Continue only from `agree` or `exact`; a refusal or `disagree` requires a new
-  strategy. `domain-differs` requires an explicit domain qualification.
-- Surface every recorded assumption. Record assumptions; do not claim they
-  were established.
+- Continue only from `agree` or `exact`; a refusal or `disagree` needs a new
+  strategy; `domain-differs` needs an explicit domain qualification.
+- Surface every recorded assumption; record them, never claim they were
+  established.
 - Results are mechanically checked, never proved.
 - Narrative comments and plots are unverified and never justify a result.

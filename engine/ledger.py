@@ -55,6 +55,15 @@ def _branch_hash(from_step, reason):
     return _step_hash('branch-next', from_step, reason)
 
 
+def _decision_hash(args):
+    args = args or {}
+    consumes = ','.join(args.get('consumes') or [])
+    return hashlib.sha1(
+        f"decision|{args.get('intent', '')}|{args.get('target', '')}|"
+        f"{args.get('produces', '')}|{consumes}".encode('utf-8')
+    ).hexdigest()[:7]
+
+
 def _branch_edge_hash(marker_id, from_step, to_step, reason):
     return _step_hash(
         'branch-edge', f'{marker_id}|{from_step}|{to_step}', reason)
@@ -569,12 +578,15 @@ class Ledger(object):
         self.claims.append(claim)
         return claim
 
-    def record(self, result, goal=None, run=None):
+    def record(self, result, goal=None, run=None, decision=None):
         """Append a successful primitive result; returns the step record.
 
         ``run`` tags the step with the recording session's run so branch
         markers stay run-scoped; ``None`` (direct-tier and CLI callers)
-        keeps the caller's steps in the untagged legacy run.
+        keeps the caller's steps in the untagged legacy run. ``decision``
+        tags the step with the decision record it serves — annotation
+        outside the step hash, consulted by nothing that admits, replays
+        or designates.
         """
         if not result.get('ok'):
             raise ValueError('only successful results are recorded')
@@ -639,6 +651,8 @@ class Ledger(object):
             step['goal'] = goal
         if run is not None:
             step['run'] = run
+        if decision is not None:
+            step['decision'] = decision
         if pending_branch is not None:
             # Presentation metadata only.  Mathematical authority still
             # comes exclusively from this step's registered tactic/check.
@@ -665,7 +679,7 @@ class Ledger(object):
                 self.assumptions.append(a)
         return step
 
-    def record_comment(self, text, goal=None, run=None):
+    def record_comment(self, text, goal=None, run=None, decision=None):
         """Append a narrative note. Notes are unverified prose: they carry
         no input/result, are skipped by replay, and never count as
         provenance for a final result."""
@@ -690,10 +704,57 @@ class Ledger(object):
             step['goal'] = goal
         if run is not None:
             step['run'] = run
+        if decision is not None:
+            step['decision'] = decision
         self.steps.append(step)
         return step
 
-    def record_branch(self, from_step, reason, goal=None, run=None):
+    def record_decision(self, args, goal=None, run=None):
+        """Append a decision record: the agent's stated intent for the
+        moves that follow (see `decisions.py`).
+
+        Structured like a note: no input, no result, no check, skipped by
+        replay verification, never provenance. ``consumes`` may name only
+        decisions already recorded in this run, so a decision can build on
+        earlier ones but never on something not yet stated.
+        """
+        import decisions as decisions_mod
+        rec = decisions_mod.decide_record(
+            (args or {}).get('intent'), (args or {}).get('target'),
+            (args or {}).get('produces'), (args or {}).get('consumes'))
+        if not rec['ok']:
+            raise ValueError(rec['error'])
+        args = rec['args']
+        if goal is not None and self.get_claim(goal) is None:
+            raise ValueError(f'unknown goal {goal!r}')
+        earlier = {s['id'] for s in self.steps
+                   if s.get('op') == 'decision' and s.get('run') == run}
+        for cid in args['consumes']:
+            if cid not in earlier:
+                raise ValueError(
+                    f'consumes names {cid!r}, which is not an earlier '
+                    'decision of this run')
+        n = len(self.steps) + 1
+        step = {
+            'id': f's{n}',
+            'continues': None,
+            'hash': _decision_hash(args),
+            'op': 'decision',
+            'args': args,
+            'input': None,
+            'result': None,
+            'assumptions': [],
+            'check': {'status': 'note'},
+        }
+        if goal is not None:
+            step['goal'] = goal
+        if run is not None:
+            step['run'] = run
+        self.steps.append(step)
+        return step
+
+    def record_branch(self, from_step, reason, goal=None, run=None,
+                      decision=None):
         """Record an exploration-only resume marker.
 
         The marker names an earlier transforming step but carries no result,
@@ -743,6 +804,8 @@ class Ledger(object):
             step['goal'] = goal
         if run is not None:
             step['run'] = run
+        if decision is not None:
+            step['decision'] = decision
         self.steps.append(step)
         return step
 
@@ -1049,6 +1112,38 @@ class Ledger(object):
                 replayed_steps.append(step)
                 continue
             if step['op'] == 'comment':
+                seen[step['id']] = step
+                replayed_steps.append(step)
+                continue
+            if step['op'] == 'decision':
+                # A decision is annotation: replay checks that it is still
+                # the record that was made (shape, hash, and that it builds
+                # only on earlier decisions of its run) and then consults it
+                # for nothing — no verdict, provenance or edge reads it.
+                args = step.get('args') or {}
+                error = None
+                if not isinstance(args.get('intent'), str) \
+                        or not args['intent'].strip():
+                    error = 'missing intent'
+                elif (step.get('input') is not None
+                      or step.get('result') is not None
+                      or step.get('assumptions') != []
+                      or step.get('check') != {'status': 'note'}
+                      or step.get('continues') is not None):
+                    error = 'decision carries transforming fields'
+                elif step.get('hash') != _decision_hash(args):
+                    error = 'decision hash mismatch'
+                else:
+                    for cid in args.get('consumes') or []:
+                        source = seen.get(cid)
+                        if (source is None or source.get('op') != 'decision'
+                                or source.get('run') != step.get('run')):
+                            error = (f'consumes {cid!r}, which is not an '
+                                     'earlier decision of this run')
+                            break
+                if error is not None:
+                    return {'status': 'failed', 'step': step.get('id', '?'),
+                            'reason': f'decision record invalid: {error}'}
                 seen[step['id']] = step
                 replayed_steps.append(step)
                 continue
@@ -1511,11 +1606,30 @@ class Ledger(object):
                                  for a in alternatives))
                 lines.append('')
 
+        import decisions as decisions_mod
+        coverage = {c['id']: c for c in decisions_mod.coverage(self)}
+
         def render_step(step):
             out = []
             if step['op'] == 'comment':
                 out.append(f"**{step['id']}** *note* — "
                            f"{_markdown_prose(step['args']['text'])}")
+                out.append('')
+                return out
+            if step['op'] == 'decision':
+                args = step['args']
+                extra = ''
+                if args.get('target'):
+                    extra += f" (target ${_display_latex(args['target'])}$)"
+                if args.get('produces'):
+                    extra += (f" (produces "
+                              f"${_display_latex(args['produces'])}$)")
+                cov = coverage.get(step['id'])
+                verdict = (f" — **{decisions_mod.badge(cov)}**"
+                           if cov else '')
+                out.append(f"**{step['id']}** *decision* — "
+                           f"{_markdown_prose(args['intent'])}{extra}"
+                           f"{verdict}")
                 out.append('')
                 return out
             if step['op'] == 'branch':
@@ -1649,10 +1763,22 @@ class Ledger(object):
                     detail += f'; given {conclusion["premise"]}'
             lines.append(f"CLAIM {claim['id']}#{claim['hash']} [{verdict}] "
                          f"{claim['statement']}{detail}")
+        import decisions as decisions_mod
+        coverage = {c['id']: c for c in decisions_mod.coverage(self)}
         for step in self.steps:
             if step['op'] == 'comment':
                 lines.append(f"{step['id']}#{step['hash']} [--] note: "
                              f"{step['args']['text']}")
+                continue
+            if step['op'] == 'decision':
+                args = step['args']
+                extra = ''.join(
+                    f'; {key} {args[key]}' for key in ('target', 'produces')
+                    if args.get(key))
+                cov = coverage.get(step['id'])
+                verdict = (f" [{decisions_mod.badge(cov)}]" if cov else '')
+                lines.append(f"{step['id']}#{step['hash']} [--] decision: "
+                             f"{args['intent']}{extra}{verdict}")
                 continue
             if step['op'] == 'branch':
                 edge = edge_by_marker.get(step['id']) or {}
