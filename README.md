@@ -234,9 +234,12 @@ Then `backend! codex`, or leave `backend! auto` — with no OpenRouter key
 configured, a signed-in account is selected automatically.
 
 `model!` lists what your account offers rather than the OpenRouter catalog —
-`gpt-5.6-sol`, `-terra`, `-luna`, and older releases with the currently
-pinned runtime. ToyMath hardcodes no Codex model: with no explicit choice the
-runtime's own default is used, so the two catalogs never mix.
+with the currently pinned runtime (0.177.3) that is the 6.x family
+(`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, …) and `gpt-5.6-luna`.
+The catalog depends on the runtime version as well as the account: under the
+previous pin (0.144.4) the server refused every 6.x id as outside the
+accessible catalog. ToyMath hardcodes no Codex model: with no explicit choice
+the runtime's own default is used, so the two catalogs never mix.
 
 What ToyMath does and does not touch:
 
@@ -257,7 +260,8 @@ What ToyMath does and does not touch:
 - **Each run is contained.** A fresh ephemeral thread, an empty working
   directory outside the repository, a read-only sandbox, no approvals, and
   every capability switch off, in a dedicated Codex home separate from your
-  CLI one.
+  CLI one. That includes what the runtime would do without a tool: no
+  analytics, no snapshot of your login shell, no bundled skills.
 
 ## Quick start
 
@@ -324,7 +328,7 @@ written into a notebook, a ledger, or a trace.
 | `TOYMATH_OPENAI_BASE_URL` | OpenRouter | Points the same backend at any OpenAI-compatible endpoint — Ollama (`http://localhost:11434/v1`), vLLM, LM Studio, a gateway. Also selects the backend under `backend! auto`. Provider order does not apply there. |
 | `TOYMATH_OPENAI_API_KEY` | a placeholder | That endpoint's own credential *(secret)*, if it wants one. `OPEN_ROUTER` is never sent to a redirected endpoint. |
 | `TOYMATH_AGENT_BACKEND` | unset | Forces `openrouter` or `codex`. Outranked only by an explicit `backend!` in the notebook. |
-| `TOYMATH_CODEX_MODEL` | the account's own default | Default model for the Codex backend. ToyMath hardcodes none — the runtime chooses (`gpt-5.6-sol` with the currently pinned one). `model!` overrides it per notebook. |
+| `TOYMATH_CODEX_MODEL` | the account's own default | Default model for the Codex backend. ToyMath hardcodes none — the runtime chooses (`gpt-6.3-astra` with the currently pinned one). `model!` overrides it per notebook. |
 | `TOYMATH_CODEX_HOME` | `~/.toymath/codex-home` | ToyMath's dedicated Codex home. Must not be the general one; a directory ToyMath did not create is refused rather than overwritten. |
 | `CODEX_HOME` | `~/.codex` | Read only to know which home to stay out of. ToyMath never reads its contents or its `auth.json`. |
 

@@ -53,7 +53,7 @@ llm = [
 # explicitly experimental, so the capability-containment contract is only
 # meaningful against the version it was validated with.
 codex = [
-    "openai-codex==0.144.4",
+    "openai-codex==0.177.3",
 ]
 
 [project.urls]

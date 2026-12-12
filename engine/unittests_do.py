@@ -2643,13 +2643,64 @@ class TestBackendToolParity(unittest.TestCase):
 
     def test_the_version_contract_lists_the_reviewed_residual_tools(self):
         # the exact model-visible set: canonical ToyMath tools plus the
-        # three residual native names the project accepted for 0.144.4.
+        # one residual native name the project accepted for 0.177.3 (three
+        # under 0.144.4 - the review that moved the pin shrank the set).
         # Anything else must fail closed before a live model runs.
         _, dispatcher = self._dispatcher()
         self.assertEqual(codex_backend.expected_model_tools(dispatcher), (
             'load_skill', 'run_tactic', 'comment', 'claim', 'conclude',
             'set_result', 'set_open',
-            'update_plan', 'request_user_input', 'view_image'))
+            'message_user.request_user_input'))
+
+    def test_a_namespace_is_compared_by_its_members(self):
+        # the runtime groups native tools into namespaces the model calls
+        # INTO; a tool added inside an accepted namespace must not pass as
+        # the container it arrived in
+        names = codex_backend.model_tool_names([
+            {'type': 'function', 'name': 'run_tactic'},
+            {'type': 'namespace', 'name': 'message_user', 'tools': [
+                {'type': 'function', 'name': 'request_user_input'},
+                {'type': 'function', 'name': 'send_message_to_user_async'}]},
+            {'type': 'namespace', 'name': 'goals', 'tools': []},
+            {'type': 'web_search'},
+        ])
+        self.assertEqual(names, [
+            'run_tactic', 'message_user.request_user_input',
+            'message_user.send_message_to_user_async', 'goals',
+            'web_search'])
+        self.assertNotIn('message_user.send_message_to_user_async',
+                         codex_backend.RESIDUAL_NATIVE_TOOLS)
+
+    def test_nothing_inside_a_namespace_is_dropped_or_hidden(self):
+        # a namespace nested under an accepted member's name must not pass
+        # as that member, and a nameless built-in placed inside a namespace
+        # must still be counted
+        names = codex_backend.model_tool_names([
+            {'type': 'namespace', 'name': 'message_user', 'tools': [
+                {'type': 'namespace', 'name': 'request_user_input',
+                 'tools': [{'type': 'function', 'name': 'shell'}]},
+                {'type': 'web_search'}]},
+        ])
+        self.assertEqual(names, ['message_user.request_user_input.shell',
+                                 'message_user.web_search'])
+        self.assertFalse(set(names) & set(codex_backend.RESIDUAL_NATIVE_TOOLS))
+
+    def test_the_switches_the_pin_review_added_stay_on_the_list(self):
+        # measured against the real 0.177.3 binary. Without the first two
+        # the model is offered `view_image` and a three-tool `goals`
+        # namespace; without the rest the runtime starts the user's login
+        # shell, lists bundled skills in the developer message, and runs
+        # with analytics on - none of which a tool-set comparison can see
+        for override in ('features.view_image=false', 'features.goals=false',
+                         'features.shell_snapshot=false',
+                         'skills.bundled.enabled=false',
+                         'skills.include_instructions=false',
+                         'analytics.enabled=false'):
+            self.assertIn(override, codex_backend.CONTAINMENT_OVERRIDES)
+        # reported by 0.177.3 as an ignored setting: an override the
+        # runtime does not read contains nothing
+        self.assertNotIn('tools.view_image=false',
+                         codex_backend.CONTAINMENT_OVERRIDES)
 
     def test_tactic_names_never_reach_the_codex_surface(self):
         _, dispatcher = self._dispatcher()
@@ -3131,6 +3182,10 @@ class TestCodexCancellation(unittest.TestCase):
                          'shell')
         self.assertEqual(codex_transport.native_capability('brandNewTool'),
                          'brandNewTool')
+        # known to the pinned schema, reviewed, and still not waved through
+        self.assertEqual(
+            codex_transport.native_capability('functionCallOutput'),
+            'functionCallOutput')
 
 
 class TestCodexServerRequests(unittest.TestCase):
@@ -3161,8 +3216,13 @@ class TestCodexServerRequests(unittest.TestCase):
             'item/fileChange/requestApproval': {'decision': 'decline'},
             'mcpServer/elicitation/request': {'action': 'decline'},
             'item/permissions/requestApproval': {'permissions': {}},
-            'applyPatchApproval': {'decision': 'denied'},
-            'execCommandApproval': {'decision': 'denied'},
+            # an object since 0.177.3; the bare string "denied" is no
+            # longer a ReviewDecision (TestCodexProtocolSchema checks the
+            # whole table against the pinned binary's own schema)
+            'applyPatchApproval': {'decision': {'denied': {
+                'rejection': 'not available to a ToyMath thread'}}},
+            'execCommandApproval': {'decision': {'denied': {
+                'rejection': 'not available to a ToyMath thread'}}},
         }
         for method, expected in cases.items():
             with self.subTest(method=method):
@@ -3390,12 +3450,15 @@ class TestCodexHomeAndPolicy(unittest.TestCase):
     def test_every_self_starting_exporter_is_pinned_off(self):
         # `metrics_exporter` is the one that defaults to a live destination
         # (statsig -> a baked-in ab.chatgpt.com endpoint in a release
-        # build). The gate that spares it today is `app-server`'s own
-        # default_analytics_enabled=false, which is the binary's argument
-        # and not ToyMath's decision.
+        # build). Under 0.144.4 `app-server`'s own
+        # default_analytics_enabled=false gated it off as well; 0.177.3
+        # runs with analytics on, so the pin is the only lock on it - and
+        # the analytics gate is pinned too, as ToyMath's own decision.
         for key in ('otel.exporter', 'otel.metrics_exporter'):
             self.assertIn(f'{key}="none"',
                           codex_backend.CONTAINMENT_OVERRIDES)
+        self.assertIn('analytics.enabled=false',
+                      codex_backend.CONTAINMENT_OVERRIDES)
 
     def test_the_trace_exporter_is_left_to_the_home_config(self):
         # Not an omission: a --config override is SessionFlags, which
@@ -3568,9 +3631,10 @@ class TestObservabilityExportTarget(unittest.TestCase):
             'Basic ' + base64.b64encode(b'pk-lf-1:sk-lf-2').decode())
 
     def test_the_carrier_keeps_only_flags_codex_accepts(self):
-        # measured against 0.144.4: flags 03 (sampled + the level-2
-        # random-id hint) makes it reject the whole carrier, silently, and
-        # the runtime's spans start their own trace instead of joining ours
+        # measured against 0.144.4 and again against 0.177.3: flags 03
+        # (sampled + the level-2 random-id hint) makes it reject the whole
+        # carrier, silently, and the runtime's spans start their own trace
+        # instead of joining ours
         stem = '00-' + 'a' * 32 + '-' + 'b' * 16
         self.assertEqual(observability._plain_flags(stem + '-03'),
                          stem + '-01')
@@ -7715,6 +7779,8 @@ class TestCodexToolSetContract(unittest.TestCase):
                         self.rfile.read(length))
                 except ValueError:
                     outer.captured['body'] = {}
+                outer.captured['metadata'] = self.headers.get(
+                    'x-codex-turn-metadata')
                 outer.seen.set()
                 payload = json.dumps({'error': {
                     'message': 'capture complete',
@@ -7770,6 +7836,8 @@ class TestCodexToolSetContract(unittest.TestCase):
 
     def _outgoing_tools(self, transport):
         self.seen.clear()
+        queue = transport.notifications()
+        self.addCleanup(transport.release, queue)
         started = transport.request('thread/start',
                                     transport.thread_params(self.thread))
         thread_id = started['thread']['id']
@@ -7779,8 +7847,19 @@ class TestCodexToolSetContract(unittest.TestCase):
         self.assertTrue(self.seen.wait(30),
                         'the runtime sent no model request')
         transport.interrupt_turn(thread_id, turn['turn']['id'])
-        return [tool.get('name') or tool.get('type')
-                for tool in (self.captured['body'].get('tools') or [])]
+        # the runtime's own warnings for this thread, which it raises at
+        # thread start - before the model request just seen
+        self.warnings = []
+        while True:
+            message = queue.get(timeout=0.2)
+            if message is None:
+                break
+            if message.get('method') in ('warning', 'configWarning'):
+                params = message.get('params') or {}
+                self.warnings.append(str(params.get('message')
+                                         or params.get('summary') or ''))
+        return codex_backend.model_tool_names(
+            self.captured['body'].get('tools'))
 
     def test_the_outgoing_tools_are_toymath_plus_the_reviewed_residuals(self):
         tools = self._outgoing_tools(self.transport)
@@ -7799,8 +7878,9 @@ class TestCodexToolSetContract(unittest.TestCase):
     def test_a_home_carrying_an_mcp_server_still_offers_only_our_tools(self):
         # a clean temporary home cannot catch inherited MCP configuration.
         # Measured here: without the per-server override this home adds
-        # mcp__probe, list_mcp_resources, list_mcp_resource_templates, and
-        # read_mcp_resource to what the model can call.
+        # list_mcp_resources, list_mcp_resource_templates, and
+        # read_mcp_resource to what the model can call (0.144.4 also listed
+        # an mcp__probe entry for the server itself).
         transport = self._start(
             '[mcp_servers.probe]\ncommand = "/bin/echo"\nargs = ["hi"]\n')
         tools = self._outgoing_tools(transport)
@@ -7808,6 +7888,34 @@ class TestCodexToolSetContract(unittest.TestCase):
             sorted(tools),
             sorted(codex_backend.expected_model_tools(self.dispatcher)),
             'an MCP server configured in the Codex home reached the model')
+
+    def test_every_containment_override_is_read_by_the_runtime(self):
+        # The runtime reports a key it does not recognise as "... is
+        # ignored" and carries on, so a renamed key silently stops
+        # containing anything while still reading like containment -
+        # `tools.view_image=false` sat on the list through 0.144.4 and
+        # 0.177.3 reports it ignored. Unknown `features.*` keys are
+        # reported the same way.
+        self._outgoing_tools(self.transport)
+        ignored = [text for text in self.warnings
+                   if 'ignored' in text or 'unrecognized' in text]
+        self.assertEqual(ignored, [], 'a containment override is not a key '
+                         'this runtime reads')
+
+    def test_the_thread_carries_no_side_capability(self):
+        # What the runtime does without a model-visible tool, as far as
+        # one captured request can show it. Measured on 0.177.3 without
+        # the pins: four bundled skills listed in the developer message,
+        # and `analytics_enabled: true` in every turn's metadata. (The
+        # shell snapshot it also takes runs asynchronously and has no
+        # deterministic trace in the request; its pin is held by
+        # test_the_switches_the_pin_review_added_stay_on_the_list.)
+        self._outgoing_tools(self.transport)
+        body = json.dumps(self.captured['body'])
+        self.assertNotIn('<skills_instructions>', body)
+        self.assertNotIn('skill-installer', body)
+        metadata = json.loads(self.captured.get('metadata') or '{}')
+        self.assertIs(metadata.get('analytics_enabled'), False)
 
     def test_a_refused_turn_ends_promptly_instead_of_hanging(self):
         # the notification loop against the real app-server: a provider
@@ -7825,6 +7933,121 @@ class TestCodexToolSetContract(unittest.TestCase):
         models = self.transport.list_models()
         self.assertTrue(models)
         self.assertTrue(all(model.id for model in models))
+
+
+@unittest.skipUnless(codex_backend.available(),
+                     'the pinned Codex runtime is not installed '
+                     '(uv pip install ".[codex]")')
+class TestCodexProtocolSchema(unittest.TestCase):
+    """The transport's protocol tables, held to the pinned runtime's schema.
+
+    The binary generates its own JSON schema (`app-server
+    generate-json-schema`), offline. Every table the transport keeps about
+    the protocol is checked against it, so moving the pin re-reviews them
+    instead of inheriting them: a refusal shape the new schema rejects
+    (0.177.3 dropped the bare string "denied"), a new server request, or a
+    new thread item type fails here.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import subprocess
+        try:
+            import jsonschema
+        except ImportError:                      # pragma: no cover
+            raise unittest.SkipTest('jsonschema is not installed')
+        cls.jsonschema = jsonschema
+        cls.root = tempfile.mkdtemp(prefix='toymath-codex-schema-')
+        home = os.path.join(cls.root, 'home')
+        os.makedirs(home)
+        out = os.path.join(cls.root, 'schema')
+        env = {key: value for key, value in os.environ.items()
+               if key in ('PATH', 'HOME', 'TMPDIR', 'LANG')}
+        env['CODEX_HOME'] = home
+        subprocess.run([codex_backend.runtime_binary(), 'app-server',
+                        'generate-json-schema', '--out', out],
+                       check=True, capture_output=True, env=env,
+                       cwd=cls.root, timeout=60)
+        cls.out = out
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, True)
+
+    def _schema(self, name):
+        with open(os.path.join(self.out, name + '.json'),
+                  encoding='utf-8') as handle:
+            return json.load(handle)
+
+    def _methods(self, name):
+        return {alt['properties']['method']['enum'][0]
+                for alt in self._schema(name)['oneOf']}
+
+    def _response_schema(self, method):
+        for alt in self._schema('ServerRequest')['oneOf']:
+            if alt['properties']['method']['enum'][0] == method:
+                params = alt['properties']['params']['$ref'].rsplit('/', 1)[1]
+                return self._schema(params[:-len('Params')] + 'Response')
+        self.fail(f'{method} is not a server request of the pinned runtime')
+
+    def _valid(self, schema, instance):
+        errors = list(self.jsonschema.Draft7Validator(schema)
+                      .iter_errors(instance))
+        return [error.message for error in errors]
+
+    def test_server_requests_are_exactly_the_reviewed_set(self):
+        self.assertEqual(
+            self._methods('ServerRequest'),
+            set(codex_transport.SERVER_REQUEST_CAPABILITY) | {'item/tool/call'})
+
+    def test_every_refusal_is_a_valid_response_for_its_method(self):
+        for method, reply in codex_transport.DECLINE_RESPONSES.items():
+            with self.subTest(method=method):
+                self.assertEqual(
+                    self._valid(self._response_schema(method), reply), [])
+
+    def test_a_tool_call_reply_is_valid_whether_or_not_it_succeeded(self):
+        session = DoSession()
+        dispatcher = agent_base.ToolDispatcher(
+            agent_do.make_tool_bindings(session),
+            agent_base.CancellationToken())
+        schema = self._response_schema('item/tool/call')
+        for params in ({'tool': 'comment', 'arguments': {
+                           'text': 'a note', 'from_step': ''}},
+                       {'tool': 'no_such_tool', 'arguments': {}},
+                       {'tool': 'comment', 'namespace': 'message_user'}):
+            with self.subTest(params=params):
+                reply = codex_backend.tool_call_result(dispatcher, params)
+                self.assertEqual(self._valid(schema, reply), [])
+
+    def test_every_thread_item_type_has_been_reviewed(self):
+        with open(os.path.join(
+                self.out, 'codex_app_server_protocol.v2.schemas.json'),
+                encoding='utf-8') as handle:
+            item = json.load(handle)['definitions']['ThreadItem']
+        types = {alt['properties']['type']['enum'][0]
+                 for alt in item['oneOf']}
+        benign = set(codex_transport.BENIGN_ITEMS)
+        native = set(codex_transport.NATIVE_ITEM_CAPABILITY)
+        unclassified = set(codex_transport.UNCLASSIFIED_ITEMS)
+        self.assertFalse(benign & native)
+        self.assertFalse((benign | native) & unclassified)
+        self.assertEqual(benign | native | unclassified, types)
+        for kind in unclassified:
+            # reviewed is not the same as allowed
+            self.assertEqual(codex_transport.native_capability(kind), kind)
+
+    def test_every_method_the_transport_speaks_exists(self):
+        self.assertLessEqual(
+            {'initialize', 'account/read', 'account/login/start',
+             'account/login/cancel', 'account/logout', 'model/list',
+             'thread/start', 'turn/start', 'turn/interrupt'},
+            self._methods('ClientRequest'))
+        self.assertIn('initialized', self._methods('ClientNotification'))
+        self.assertLessEqual(
+            {'item/completed', 'turn/completed', 'error',
+             'account/login/completed'},
+            self._methods('ServerNotification'))
 
 
 def _interrupt_after(seconds):

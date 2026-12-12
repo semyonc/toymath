@@ -14,14 +14,31 @@ and can never become a designated value.
 Capability containment is the part that needs saying out loud. Codex is
 normally a coding agent, so the thread is created with an empty working
 directory outside the repository, a read-only sandbox, no network, and every
-available capability switch off. The pinned 0.144.4 runtime still leaves
-three native tools visible - `update_plan`, `request_user_input`, and
-`view_image` - and offers no endpoint that reports the effective tool list.
+available capability switch off. The pinned 0.177.3 runtime still leaves
+one native tool visible - `request_user_input`, inside a `message_user`
+namespace - and offers no endpoint that reports the effective tool list.
 ToyMath accepts that residual exposure for this experimental backend under
 four independent controls: the generated role policy, the isolated runtime,
 an exact model-visible tool-set contract test, and this client, which
 refuses every tool call outside the canonical surface and invalidates any
 run that reaches for a native one.
+
+The exception was re-reviewed when the pin moved from 0.144.4 (2026-12-12),
+because the contract test failed as designed: that runtime left three
+residuals (`update_plan`, `request_user_input`, `view_image`), and 0.177.3
+with the same switches leaves a different three (`message_user`,
+`view_image`, and a new `goals` namespace of three tools). Measured against
+the real binary, `features.goals=false` removes the goal tools and
+`features.view_image=false` now removes `view_image` (on 0.144.4 no switch
+did), so the accepted residual set SHRANK from three names to one.
+
+The same review looked at what the runtime does WITHOUT a model-visible
+tool, which the tool-set contract cannot see. Three things, each with a
+switch now pinned (see CONTAINMENT_OVERRIDES): it starts the user's login
+shell, sourcing their rc files, to snapshot it into the home; it installs
+bundled skills into the home and lists them in the developer message; and
+0.177.3's app-server runs with analytics ON. The first two were already
+true of 0.144.4.
 """
 import json
 import logging
@@ -44,10 +61,15 @@ log = logging.getLogger('toymath.agent.codex')
 # home. Visible, and behaviourally prohibited: a run that invokes one is
 # interrupted and produces no result. Anything beyond this set fails closed
 # rather than being quietly accepted.
-RESIDUAL_NATIVE_TOOLS = ('update_plan', 'request_user_input', 'view_image')
+#
+# The runtime now groups native tools into NAMESPACES, and a namespace is a
+# container the model can call into, so the contract is over qualified
+# member names (`model_tool_names`): a second tool appearing inside
+# `message_user` must fail the contract exactly like a new top-level tool.
+RESIDUAL_NATIVE_TOOLS = ('message_user.request_user_input',)
 
 # the exact SDK/runtime pair the containment contract was validated against
-PINNED_SDK_VERSION = '0.144.4'
+PINNED_SDK_VERSION = '0.177.3'
 
 #: ToyMath is installed from a clone, not PyPI, so the extra is named
 #: against the project directory - `toymath[codex]` would not resolve.
@@ -74,9 +96,15 @@ _BARE_KEY = re.compile(r'^[A-Za-z0-9_-]+$')
 #: ordinary request timeout would hold the kernel far too long.
 LOGIN_CANCEL_TIMEOUT = 5.0
 
-# Every capability switch the pinned runtime offers, off. The residual three
-# survive this list - that is the documented, accepted exception - but shell,
-# patch, web, apps, plugins, and subagents do not.
+# Every capability switch the pinned runtime offers, off. The one residual
+# survives this list - that is the documented, accepted exception - but
+# shell, patch, web, apps, plugins, and subagents do not.
+#
+# Every entry must be a key the runtime RECOGNISES. It reports an unknown or
+# renamed one as "... is ignored" and carries on, so a key that stopped
+# meaning anything contains nothing while still looking like containment:
+# `tools.view_image=false` sat here through 0.144.4 and is reported ignored
+# by 0.177.3. The contract test fails on any such warning.
 #
 # MCP is deliberately NOT here: it has no global switch in this runtime.
 # Measured against the real binary, `mcp_servers={}` does not clear an
@@ -88,7 +116,27 @@ CONTAINMENT_OVERRIDES = (
     'sandbox_mode="read-only"',
     'web_search="disabled"',
     'tools.web_search=false',
-    'tools.view_image=false',
+    # Measured against the real 0.177.3 binary: this feature flag removes
+    # `view_image`. The `tools.view_image=false` that used to stand here
+    # never did, and 0.177.3 reports it as an ignored setting.
+    'features.view_image=false',
+    # A namespace of three tools (create_goal, get_goal, update_goal) that
+    # 0.177.3 offers by default. A goal is state that outlives the turn and
+    # a budget the model sets for itself; a ToyMath thread has neither.
+    'features.goals=false',
+    # No model-visible tool, so the tool-set contract cannot see it: at
+    # thread start the runtime runs the user's login shell (`zsh -lc`,
+    # sourcing their rc file and whatever that starts) to snapshot it into
+    # the home - an environment that can hold exported secrets. Measured on
+    # 0.144.4 and 0.177.3; with this switch no process is started.
+    'features.shell_snapshot=false',
+    # Bundled skills (image generation, OpenAI docs, a skill installer that
+    # fetches from GitHub) are written into the home and listed in the
+    # developer message, steering toward capabilities this thread does not
+    # have. `bundled` stops the install; `include_instructions` stops the
+    # listing, including skills an older runtime already installed here.
+    'skills.bundled.enabled=false',
+    'skills.include_instructions=false',
     'apps._default.enabled=false',
     'features.shell_tool=false',
     'features.unified_exec=false',
@@ -112,16 +160,24 @@ CONTAINMENT_OVERRIDES = (
     #   `exporter`         - logs; defaults to none
     #   `metrics_exporter` - defaults to STATSIG, which resolves in a
     #                        release build to a baked-in OTLP endpoint at
-    #                        ab.chatgpt.com with a baked-in API key.
-    #                        `app-server` happens to pass
-    #                        default_analytics_enabled=false, which gates
-    #                        it off today - but that is the binary's
-    #                        argument, not ToyMath's decision, and any
-    #                        `analytics.enabled=true` in a lower config
-    #                        layer flips the gate back. Pinning the
-    #                        exporter holds regardless of both.
+    #                        ab.chatgpt.com with a baked-in API key (both
+    #                        still in the 0.177.3 binary). Under 0.144.4
+    #                        `app-server` passed
+    #                        default_analytics_enabled=false, which gated
+    #                        it off; 0.177.3 does not - every turn's
+    #                        metadata reports `analytics_enabled: true` -
+    #                        so the gate that used to be a second lock is
+    #                        open, and this pin holds on its own.
     'otel.exporter="none"',
     'otel.metrics_exporter="none"',
+    # The gate itself, now ToyMath's decision rather than the binary's
+    # default. The binary carries an analytics-events client for the
+    # ChatGPT backend; a signed-out offline run sent it nothing, so its
+    # traffic on a signed-in account was not observed, and the pin rests
+    # on the flag. Measured on 0.177.3: with this pin the turn metadata
+    # reports `analytics_enabled: false`, and the runtime's trace export
+    # to a configured collector is unaffected.
+    'analytics.enabled=false',
     # LANDMINE: `otel.trace_exporter` deliberately does NOT belong here,
     # tidy as the third line would look. It already defaults to none, so
     # pinning it buys no containment - and a `--config` override is
@@ -328,11 +384,12 @@ def mcp_overrides(home):
     """Config overrides that disable every MCP server this home configures.
 
     The containment claim has to be enforced, not asserted. Measured against
-    the pinned runtime, a home carrying one `mcp_servers` entry adds four
-    model-visible tools (the server's own, plus `list_mcp_resources`,
-    `list_mcp_resource_templates`, and `read_mcp_resource`), and a
-    whole-table override does not remove them - only naming each server
-    does. So they are enumerated here and switched off individually.
+    0.144.4 and again against 0.177.3, a home carrying one `mcp_servers`
+    entry adds model-visible tools (`list_mcp_resources`,
+    `list_mcp_resource_templates`, and `read_mcp_resource`, plus whatever
+    the server itself lists), and a whole-table override does not remove
+    them - only naming each server does. So they are enumerated here and
+    switched off individually.
 
     A server whose name cannot be expressed as a dotted override key is a
     hard error: leaving one enabled is not an option.
@@ -693,12 +750,40 @@ def dynamic_tools(dispatcher):
 def expected_model_tools(dispatcher):
     """The exact model-visible tool set this backend will accept.
 
-    The version contract: the canonical ToyMath tools plus the three
-    reviewed residual native names. A new native tool, an inherited MCP
-    helper, or a disappearing restriction fails this check - and the Codex
-    backend is disabled - until the exception is reviewed again.
+    The version contract: the canonical ToyMath tools plus the reviewed
+    residual native names. A new native tool, an inherited MCP helper, a
+    new member of a residual namespace, or a disappearing restriction fails
+    this check - and the Codex backend is disabled - until the exception is
+    reviewed again.
     """
     return tuple(dispatcher.names) + RESIDUAL_NATIVE_TOOLS
+
+
+def model_tool_names(tools, prefix=''):
+    """Every callable name in an outgoing `tools` array, namespaces opened.
+
+    A namespace entry carries its own `tools` list, and the model calls the
+    members, not the container. Comparing container names alone would let a
+    tool added INSIDE an accepted namespace through unreviewed, so a member
+    is reported as `namespace.member` - recursively, so a namespace nested
+    under an accepted member name cannot pass as that member. Nothing is
+    dropped: a nameless member is reported by its type, and a namespace
+    whose member list is empty or unreadable is reported under its own
+    name - either way a name nothing accepted matches, so it fails closed.
+    """
+    names = []
+    for tool in tools or ():
+        if not isinstance(tool, dict):
+            names.append(prefix + repr(tool))
+            continue
+        name = prefix + str(tool.get('name') or tool.get('type'))
+        members = tool.get('tools')
+        if tool.get('type') == 'namespace' or members is not None:
+            if isinstance(members, list) and members:
+                names.extend(model_tool_names(members, prefix=name + '.'))
+                continue
+        names.append(name)
+    return names
 
 
 def capture_config_overrides(base_url, key_var='TOYMATH_CAPTURE_KEY'):

@@ -619,18 +619,43 @@ if isinstance(n, IntegerValue): ...
   means kernel death closes the child's stdin and the app-server exits on
   EOF, and `close()` still terminates it explicitly.
 - Codex capability containment is an accepted, bounded exception, not a
-  claim: the pinned runtime still exposes `update_plan`,
-  `request_user_input`, and `view_image`. The contract test captures the real
-  outgoing tool array; if it changes, the exception is re-reviewed rather
-  than the expectation widened. Never say those tools are disabled.
+  claim: the pinned runtime (`openai-codex==0.177.3`) still exposes one
+  native tool, `request_user_input`, inside a `message_user` namespace. The
+  contract test captures the real outgoing tool array and compares
+  namespace MEMBERS by qualified name (`message_user.request_user_input`,
+  `codex.model_tool_names`), so a tool added inside an accepted namespace
+  fails it like a new top-level tool. If it changes, the exception is
+  re-reviewed rather than the expectation widened — the 0.144.4 → 0.177.3
+  move did exactly that, and the set shrank from three (`update_plan`,
+  `request_user_input`, `view_image`) to one. Never say that tool is
+  disabled.
+- The runtime also acts WITHOUT a model-visible tool, which the tool-set
+  contract cannot see, so moving the pin includes reading
+  `codex features list` and watching one thread's processes, home and
+  request. Measured on 0.177.3 (the first two on 0.144.4 as well): it starts
+  the user's login shell, sourcing their rc file, to snapshot it into the
+  home; it installs bundled skills there and lists them in the developer
+  message; and its app-server runs with analytics on. Each is pinned off in
+  `CONTAINMENT_OVERRIDES` (`features.shell_snapshot`, `skills.bundled`,
+  `skills.include_instructions`, `analytics.enabled`). The daemon and
+  update features were measured inert on a stdio app-server (logged out,
+  20 s idle: no socket, no child process) and are not pinned. LANDMINE: a
+  key the runtime does not recognise is reported "… is ignored" and
+  skipped, so a renamed override contains nothing while still reading like
+  containment — `tools.view_image=false` was such a key; the contract test
+  fails on that warning. The transport's protocol tables (refusal shapes, server
+  requests, thread item types) are likewise checked against the schema the
+  pinned binary generates: 0.177.3 turned the legacy approvals' `"denied"`
+  into an object, so the old reply was no longer a valid one.
 - LANDMINE: MCP has no global off switch in the pinned runtime, and
   `--config` overrides *merge* into the home's config rather than replacing
-  it — `mcp_servers={}` looks like a kill switch and does nothing. Measured:
-  one configured server adds `mcp__<name>`, `list_mcp_resources`,
-  `list_mcp_resource_templates`, and `read_mcp_resource` to the model's tool
-  array. `codex.mcp_overrides()` enumerates the home's servers and disables
-  each by name; an unaddressable name is a hard error. Keep the contract
-  test's populated-home case — a clean temp home cannot catch this.
+  it — `mcp_servers={}` looks like a kill switch and does nothing. Measured
+  (0.144.4 and 0.177.3): one configured server adds `list_mcp_resources`,
+  `list_mcp_resource_templates`, and `read_mcp_resource`, plus the server's
+  own tools, to the model's tool array. `codex.mcp_overrides()` enumerates
+  the home's servers and disables each by name; an unaddressable name is a
+  hard error. Keep the contract test's populated-home case — a clean temp
+  home cannot catch this.
 - The Codex backend runs only on a managed ChatGPT account. `logged_in` is
   also true for the runtime's `apiKey` and `amazonBedrock` account types,
   which bill a different credential; check `status.usable`, never
@@ -682,9 +707,11 @@ if isinstance(n, IntegerValue): ...
   default. That pipeline is three exporters, not one: `otel.exporter`
   (logs) and `otel.metrics_exporter` are both pinned to `"none"`, the
   latter because it defaults to `statsig`, i.e. a baked-in
-  `ab.chatgpt.com` endpoint and API key in a release build; the
-  `analytics.enabled` gate that spares it today is `app-server`'s own
-  default argument, not ToyMath's decision. LANDMINE: do NOT complete the
+  `ab.chatgpt.com` endpoint and API key in a release build. Under 0.144.4
+  `app-server`'s own default kept the `analytics.enabled` gate shut as a
+  second lock; 0.177.3 runs with it open (every turn's metadata reports
+  `analytics_enabled: true`), so `analytics.enabled=false` is now pinned as
+  ToyMath's own decision. LANDMINE: do NOT complete the
   set with `otel.trace_exporter` (or `otel.log_user_prompt`). It already
   defaults to none, and a `--config` override is SessionFlags, which
   outranks `$CODEX_HOME/config.toml` — measured, pinning it exports zero
@@ -694,7 +721,8 @@ if isinstance(n, IntegerValue): ...
   because `mcp_overrides` fails closed on that same file) so the Langfuse
   credential never becomes a process argument. Pinning the key would
   silently disable it.
-- Two measured landmines in that runtime-tracing path, both silent:
+- Two measured landmines in that runtime-tracing path, both silent and
+  both re-measured on 0.177.3:
   (1) the pinned runtime rejects a `traceparent` whose flags it does not
   recognise instead of ignoring the unknown bit, and this OTel SDK emits
   `03` — so `observability._plain_flags` reduces flags to `01`/`00`, or the

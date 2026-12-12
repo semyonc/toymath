@@ -199,27 +199,37 @@ had a working `tikz` tool for. The durable file now carries the role and the
 prohibitions — which never vary — and defers the list to the thread.
 
 MCP is contained separately, because the runtime has no global switch for it:
-measured against the pinned binary, one configured server adds four
-model-visible tools, and a whole-table config override merges rather than
-replaces. So ToyMath enumerates the home's `mcp_servers` at startup and
+measured against the pinned binary, one configured server adds three MCP
+resource tools plus its own to what the model can call, and a whole-table
+config override merges rather than replaces. So ToyMath enumerates the home's `mcp_servers` at startup and
 disables each by name; a server whose name cannot be addressed that way is a
 hard error rather than one left enabled. The contract test runs against a
 home that carries a server, so the enforcement is measured and not asserted.
 
-The honest limitation: the pinned Codex runtime still leaves three native
-tools visible to the model — `update_plan`, `request_user_input`, and
-`view_image` — and offers no endpoint reporting the effective tool list.
-ToyMath accepts that residual exposure for this experimental backend and does
-not claim those tools are disabled. A contract test captures the outgoing
-request from the real runtime and fails if the tool set is anything other
-than the ToyMath tools plus those three; at run time, any tool call outside
-the ToyMath surface is refused, and a run that reaches for a native
-capability is interrupted and reports `capability_violation` with no
-chainable result. The same applies to server-initiated requests: a ToyMath
-tool call is the only one answered normally, and every other method in the
-runtime's protocol — approvals, elicitations, a token refresh, or something
-this version has never seen — gets that method's own refusal shape and
-invalidates the run.
+The honest limitation: the pinned Codex runtime (0.177.3) still leaves one
+native tool visible to the model — `request_user_input`, inside a
+`message_user` namespace — and offers no endpoint reporting the effective
+tool list. ToyMath accepts that residual exposure for this experimental
+backend and does not claim the tool is disabled. A contract test captures the
+outgoing request from the real runtime and fails if the tool set is anything
+other than the ToyMath tools plus that one, comparing the members of a
+namespace rather than its name, so a tool added inside it fails too. (The
+previous pin, 0.144.4, left three: `update_plan`, `request_user_input`, and
+`view_image`; moving the pin re-reviewed the exception and shrank it.) The
+same test fails if the runtime reports any containment switch as an ignored
+setting, and the side effects that need no tool — a snapshot of the user's
+login shell, bundled skills listed in the instructions, analytics — are
+switched off and checked in the captured request where they leave a trace.
+At run time, any tool call outside the ToyMath surface is refused, and a run
+that reaches for a native capability is interrupted and reports
+`capability_violation` with no chainable result. The same applies to
+server-initiated requests: a ToyMath tool call is the only one answered
+normally, and every other method in the runtime's protocol — approvals,
+elicitations, a token refresh, or something this version has never seen —
+gets that method's own refusal shape and invalidates the run. Those shapes
+are validated against the schema the pinned binary generates, because they
+move with it: 0.177.3 turned the legacy approvals' `"denied"` into an
+object.
 
 Whatever the backend, the trust boundary is the same: the model chooses
 strategy and calls tools, while the tactic registry, the independent numeric
@@ -458,7 +468,7 @@ OPEN_ROUTER=sk-or-...
 OPENROUTER_MODEL=anthropic/claude-sonnet-5
 TOYMATH_AGENT_BACKEND=auto
 # optional, for the experimental Codex backend. Unset, the runtime's own
-# default is used (gpt-5.6-sol with the pinned one); this overrides it.
+# default is used (gpt-6.3-astra with the pinned one); this overrides it.
 TOYMATH_CODEX_MODEL=gpt-5.6-luna
 TOYMATH_CODEX_HOME=~/.toymath/codex-home
 TOYMATH_SANDBOX=auto

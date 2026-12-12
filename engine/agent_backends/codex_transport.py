@@ -200,6 +200,20 @@ NATIVE_ITEM_CAPABILITY = {
     'hookPrompt': 'hook',
 }
 
+#: Item types the pinned schema defines that are DELIBERATELY left out of
+#: both maps above, so they keep failing closed under their own name.
+#: Together the three sets cover the pinned `ThreadItem` schema exactly, and
+#: a contract test holds them to it: a type a future runtime adds lands in
+#: none of them and fails that test, so it gets reviewed, not inherited.
+#:
+#: `functionCallOutput` (new in 0.177.3: id, name, namespace, output) is the
+#: output of a function call that is not a ToyMath dynamic tool call - those
+#: arrive as `dynamicToolCall`. Measured on 0.177.3: a real dynamic tool
+#: call round trip emits only `dynamicToolCall` items. Should the runtime
+#: ever emit it for ToyMath's own tools, classify it by its name and
+#: namespace; never wave the type through.
+UNCLASSIFIED_ITEMS = frozenset(('functionCallOutput',))
+
 
 def native_capability(item_type):
     """The native capability an emitted thread item reveals, or None."""
@@ -244,13 +258,21 @@ SERVER_REQUEST_CAPABILITY = {
 #: A method absent here has no refusal shape at all - `requestUserInput`
 #: must carry answers, a token refresh must carry an access token - so it is
 #: answered with a JSON-RPC error instead.
+#:
+#: The schema is the pinned runtime's, and these shapes move with it: the
+#: two legacy approvals took the bare string `"denied"` under 0.144.4, and
+#: 0.177.3's `ReviewDecision` has no such string - a denial is an object
+#: carrying a rejection. A contract test validates every entry here against
+#: the schema the pinned binary generates.
+_DENIED = {'denied': {'rejection': 'not available to a ToyMath thread'}}
+
 DECLINE_RESPONSES = {
     'item/commandExecution/requestApproval': {'decision': 'decline'},
     'item/fileChange/requestApproval': {'decision': 'decline'},
     'mcpServer/elicitation/request': {'action': 'decline'},
     'item/permissions/requestApproval': {'permissions': {}},  # grants nothing
-    'applyPatchApproval': {'decision': 'denied'},
-    'execCommandApproval': {'decision': 'denied'},
+    'applyPatchApproval': {'decision': _DENIED},
+    'execCommandApproval': {'decision': _DENIED},
 }
 
 

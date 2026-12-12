@@ -236,13 +236,15 @@ def traceparent():
 def _plain_flags(traceparent):
     """`traceparent` with only the sampled bit left in its flags.
 
-    LANDMINE, measured against Codex 0.144.4: this SDK emits flags `03`
-    (sampled + the W3C level-2 random-trace-id hint), and that runtime's
-    carrier parser rejects the whole header rather than ignoring the bit
-    it does not know - silently, so the spans simply start their own
-    trace instead of joining ours. The spec says unknown flags must be
-    ignored; a strict reader is not ours to fix, and the hint is advisory,
-    so it is dropped. Same header with `01` nests correctly.
+    LANDMINE, measured against Codex 0.144.4 and again against 0.177.3:
+    this SDK emits flags `03` (sampled + the W3C level-2 random-trace-id
+    hint), and that runtime's carrier parser rejects the whole header
+    rather than ignoring the bit it does not know - silently, so the spans
+    simply start their own trace instead of joining ours (0.177.3: 28
+    separate traces for one turn; with the sampler, nothing at all). The
+    spec says unknown flags must be ignored; a strict reader is not ours
+    to fix, and the hint is advisory, so it is dropped. Same header with
+    `01` nests correctly.
     """
     if not traceparent:
         return None
