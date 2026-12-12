@@ -1,7 +1,7 @@
 # Include documentation
 include README.md
 include CLAUDE.md
-include NOTATION.md
+include docs/NOTATION.md
 include AGENTS.md
 include LICENSE
 
