@@ -35,6 +35,7 @@ Two layers coexist:
 | `engine/context_prewarm.py` | The preparation stage: one tool-less model call selects the run's skills and route record from a library manifest before the executor starts; strict closed-set parser, union with the lexical match, fail-open fallback |
 | `engine/polyrat.py` | Canonical core for the rational fragment: sparse `Poly`, `RatFunc` with cancellation, `to_ratfunc`/`ratfunc_to_notation` |
 | `engine/ledger.py` | Step ledger: JSON persistence, assumption accumulation, replay verification |
+| `engine/references.py` | `@s12.rhs`-style references to recorded results: grammar, selectors, and the `refs`/`input_ref` re-resolution that record and replay share; resolved only in `tactic_registry.invoke_agent` |
 | `toymath_cli.py` | Agent-facing CLI; one deterministic JSON object per call |
 | `engine/agent_do.py` | `do!` Jupyter endpoint: session, canonical `ToolBinding` surface (`load_skill`, `run_tactic`, ledger controls), cancellation wiring, result finalizer |
 | `engine/agent_backends/` | Provider seam: `base.py` (request/outcome/cancellation/dispatcher), `openrouter.py` (Agents SDK), `codex.py` + `codex_transport.py` (experimental personal Codex) |
@@ -129,6 +130,38 @@ Two layers coexist:
   and capped below 10,000 characters with the tool schemas — a tactic added
   to core, or a sentence added to its SKILL.md, must be paid for by trimming
   wording elsewhere (never by dropping a measured rule).
+- A **reference** (`@s12`, `@s12.piece[0]`, `@goal`; `engine/references.py`)
+  is an ID, resolved against the session's own record and nowhere but
+  `tactic_registry.invoke_agent`. LANDMINE: never resolve one by text
+  linking — `_chain_links` is symmetric (wrapper links body, body links
+  wrapper), and "the step this text links to" swapped a limit for its body.
+  The step's `refs`/`input_ref` sit outside the hash and are re-resolved by
+  both `Ledger.record` and `replay`, so the selector readers are part of the
+  replay contract: changing one fails old references, which is the right
+  failure, and the golden selector tests say so. The chain readers
+  (`premises`/`_is_derived`, `_derived_part_source`, the `_chains_to_goal`
+  back-walk, the branch-marker gate, `_validate_conclusion`) read a recorded
+  `input_ref` FIRST, through `ledger._input_citation`, and fall back to text
+  only for typed input. Three rules, each pinned by a test that one-rule-off
+  mutants fail: a WHOLE step reference is a chain edge (a same-text twin is
+  not the step cited); a PART reference is a provenance edge, never a chain
+  edge (derived-as-a-part, and it stops a goal walk, for a part of `@goal`
+  too); only the input-bearing argument decides derivedness
+  (`system_assemble`'s typed target stays a stated premise). `_chain_links`,
+  `covers_goal` and `continues` keep their op-blind meanings, the goal
+  walk's root test is unchanged, and the walk never leaves the run: a
+  citation of an earlier run's step is no predecessor, because widening it
+  would close one run's goal on another run's work. ACCEPTED PROPERTY, not
+  an oversight: a saved reference edited to name a step with
+  character-identical result text still replays verified, and the goal walk
+  read from that file follows the twin. It cannot name a step whose result
+  differs, and every step is still re-run — the edit chooses between two
+  true citations. Do not "fix" it by hashing `input_ref`: the step hash is
+  an unkeyed label over `op|input|result` that replay never compares for a
+  transforming step (it re-runs the step instead), so hashing the reference
+  would stop no edit and would give one checked step two identities
+  depending on how its input arrived. One test pins the property so that
+  changing it is a decision.
 - Never mutate an input notation; build results into fresh/cloned ones.
 - Say "mechanically checked", never "proved".
 - Skill Markdown guides tactic choice; it never grants execution authority.

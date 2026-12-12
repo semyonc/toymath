@@ -8524,5 +8524,186 @@ class TestTailLadderAndSubstitutionDomain(unittest.TestCase):
         self.assertIsNone(spec.arguments[-1].default)
 
 
+class TestReferences(unittest.TestCase):
+    """`references.py`: the grammar, the selectors and their refusals.
+
+    The selector outputs below are GOLDEN: selectors are part of the replay
+    contract, so a reader change that moves one of them makes an old
+    reference resolve differently and fail replay. Update these only
+    together with a deliberate decision about old ledgers.
+    """
+
+    GOAL = 'x^2+2x=3'
+
+    @staticmethod
+    def _steps():
+        lin = Integration.integrate_linearity(
+            r'\int \left(x^2 - 3x + \frac{1}{x}\right) \, dx', 'x')
+        return [
+            {'id': 's1', 'op': 'apply_both_sides',
+             'result': 'x^{2}+2x - 3 = 0'},
+            {'id': 's2', 'op': 'match_coefficients',
+             'result': 'A = 2, B = 0, C = 5'},
+            {'id': 's3', 'op': 'integrate_linearity',
+             'result': lin['result'], 'terms': lin['terms']},
+            {'id': 's4', 'op': 'expand', 'result': 'x^{2}-2x+1'},
+            {'id': 's5', 'op': 'apply_both_sides',
+             'result': 'x > 0 \\land y > 1'},
+            {'id': 's6', 'op': 'comment', 'args': {'text': 'note'},
+             'input': None, 'result': None},
+            {'id': 's7', 'op': 'expand', 'result': 'x^{2}'},
+        ]
+
+    def _resolve(self, spelling):
+        import references
+        return references.resolve(spelling, self._steps(), goal=self.GOAL)
+
+    def _refused(self, spelling, goal=GOAL, needle=None):
+        import references
+        with self.assertRaises(references.RefusedReference) as caught:
+            references.resolve(spelling, self._steps(), goal=goal)
+        if needle is not None:
+            self.assertIn(needle, str(caught.exception))
+        return str(caught.exception)
+
+    def test_every_spelling_parses_and_spells_back(self):
+        import references
+        cases = {
+            '@goal': ('goal', ()),
+            '@s12': ('s12', ()),
+            '@s12.lhs': ('s12', (('lhs',),)),
+            '@s12.rhs': ('s12', (('rhs',),)),
+            '@s12.row[2]': ('s12', (('row', 2),)),
+            '@s12.piece[0]': ('s12', (('piece', 0),)),
+            '@s12.term[3]': ('s12', (('term', 3),)),
+            '@s3.rhs.term[10]': ('s3', (('rhs',), ('term', 10))),
+            '@goal.lhs': ('goal', (('lhs',),)),
+        }
+        for spelling, (base, path) in cases.items():
+            ref = references.parse(spelling)
+            self.assertEqual((ref.base, ref.path), (base, path), spelling)
+            self.assertEqual(ref.spelling(), spelling)
+            self.assertEqual(references.from_entry(ref.entry(
+                'x' if ref.is_goal else None))[0], ref)
+        # whitespace around the whole token is not part of it
+        self.assertEqual(references.parse('  @s4.rhs '),
+                         references.parse('@s4.rhs'))
+
+    def test_any_other_at_string_is_refused_with_the_usage(self):
+        import references
+        for bad in ('@', '@s', '@s0', '@s01', '@S1', '@step1', '@goal1',
+                    '@ s1', '@s1 .lhs', '@s1.', '@s1.foo', '@s1.rows',
+                    '@s1.row', '@s1.row[]', '@s1.row[01]', '@s1.row[-1]',
+                    '@s1.row[1]x', '@s1.lhs[0]', '@s1..lhs', '@goal.term',
+                    '@s1[0]', '@s1.piece[a]'):
+            with self.assertRaises(references.RefusedReference,
+                                   msg=bad) as caught:
+                references.parse(bad)
+            self.assertIn(references.USAGE, str(caught.exception), bad)
+
+    def test_the_latex_parser_rejects_the_reference_sigil(self):
+        # what makes the seam unambiguous: no LaTeX argument can be read
+        # as a reference, and no reference can fall through to the parser
+        for text in ('@s1', '@goal', 'x + @s1'):
+            with self.assertRaises(P.PrimitiveError, msg=text):
+                P.parse_latex(text)
+
+    def test_golden_selectors(self):
+        golden = {
+            '@s1': 'x^{2}+2x - 3 = 0',
+            '@s1.lhs': 'x^{2}+2x-3',
+            '@s1.rhs': '0',
+            '@s1.lhs.term[2]': '-3',
+            '@s2.row[0]': 'A=2',
+            '@s2.row[2]': 'C=5',
+            '@s2.row[1].rhs': '0',
+            '@s3.piece[0]': '\\int x^{2} \\, d x',
+            '@s3.piece[1]': '\\int 3x \\, d x',
+            '@s3.piece[2]': '\\int \\frac {1} {x} \\, d x',
+            '@s3.term[1]': '-\\int 3x \\, dx',
+            '@s4.term[0]': 'x^{2}',
+            '@s4.term[1]': '-2x',
+            '@s4.term[2]': '1',
+            '@s5.row[1]': 'y \\gt 1',
+            '@s7.term[0]': 'x^{2}',
+            '@goal': 'x^2+2x=3',
+            '@goal.rhs': '3',
+            '@goal.lhs.term[1]': '2x',
+        }
+        for spelling, expected in golden.items():
+            self.assertEqual(self._resolve(spelling), expected, spelling)
+
+    def test_term_reader_is_signed_and_guarded(self):
+        from unittest import mock
+        import references
+        self.assertEqual(references.terms('-x^2-(a+b)+3'),
+                         ['-x^{2}', '-(a+b)', '3'])
+        self.assertEqual(references.terms(r'\cos x y - \sin 2x'),
+                         ['\\cos xy', '-\\sin 2x'])
+        # a non-sum is its own single term, spelled as recorded
+        self.assertEqual(references.terms('\\frac{x}{2}'), ['\\frac{x}{2}'])
+        # the guard: summands that do not add back up are refused, never
+        # handed on (here a writer that loses one term's sign)
+        real = P.write_latex
+
+        def lossy(sym, notation):
+            out = real(sym, notation)
+            return 'x' if out == '2x' else out
+        with mock.patch.object(P, 'write_latex', lossy):
+            with self.assertRaises(references.RefusedReference) as caught:
+                references.terms('x^2-2x+1')
+        self.assertIn('add back up', str(caught.exception))
+
+    def test_selector_refusals(self):
+        self._refused('@s1.term[0]', needle='sides, not terms')
+        self._refused('@s4.lhs', needle='not a relation')
+        self._refused('@s4.row[0]', needle='no rows')
+        self._refused('@s4.piece[0]', needle='recorded no pieces')
+        self._refused('@s1.lhs.piece[0]', needle='first selector')
+        self._refused('@goal.piece[0]', needle='first selector')
+        self._refused('@s4.term[3]', needle='out of range')
+        self._refused('@s2.row[3]', needle='out of range')
+
+    def test_lookup_refusals(self):
+        self._refused('@s9', needle="unknown step 's9'")
+        self._refused('@s6', needle='not a transforming step')
+        self._refused('@goal', goal=None, needle='this run has none')
+
+    def test_step_arguments_take_the_id_and_nothing_else(self):
+        import references
+        steps = self._steps()
+        self.assertEqual(references.resolve_step_id('@s3', steps), 's3')
+        for bad, needle in (('@s3.piece[0]', 'without a selector'),
+                            ('@goal', 'not one'),
+                            ('@s9', 'unknown step'),
+                            ('@s6', 'not a transforming step')):
+            with self.assertRaises(references.RefusedReference,
+                                   msg=bad) as caught:
+                references.resolve_step_id(bad, steps)
+            self.assertIn(needle, str(caught.exception), bad)
+
+    def test_parts_lists_every_part_of_a_kind(self):
+        import references
+        steps = self._steps()
+        self.assertEqual(references.parts(steps[1]['result'], 'row'),
+                         ['A=2', 'B=0', 'C=5'])
+        self.assertEqual(len(references.parts(steps[2]['result'], 'piece',
+                                              steps[2])), 3)
+        self.assertEqual(references.parts(steps[0]['result'], 'rhs'), ['0'])
+
+    def test_recorded_entries_are_read_through_the_grammar(self):
+        import references
+        for entry in ({'step': 's1'}, {'step': 's1', 'path': [['bogus']]},
+                      {'step': 'x1', 'path': []},
+                      {'step': 's1', 'path': [['row', '1']]},
+                      {'step': 's1', 'path': [['row', True]]},
+                      {'step': 's1', 'path': [], 'extra': 1},
+                      {'goal': '', 'path': []},
+                      {'step': 's1', 'goal': 'x', 'path': []}, 's1'):
+            with self.assertRaises(references.RefusedReference,
+                                   msg=repr(entry)):
+                references.from_entry(entry)
+
+
 if __name__ == '__main__':
     unittest.main()

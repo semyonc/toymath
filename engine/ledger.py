@@ -325,6 +325,67 @@ def _structural_members(expr):
     return []
 
 
+def _input_citation(step):
+    """What a step's recorded ``input_ref`` says about its input, by record.
+
+    ``('step', id, whole)`` when the input arrived as a reference to a
+    recorded step (``whole`` False for a part: ``@s3.piece[0]``),
+    ``('goal', None, whole)`` when it arrived as ``@goal``, and ``None`` for
+    typed input — the only case the text readers below still decide.
+
+    The three rules every reader keeps (`references.py` decides
+    `input_ref` from the input-bearing argument alone, by string identity):
+
+    1. A WHOLE step reference is a chain edge.
+    2. A PART reference is a provenance edge, never a chain edge: the input
+       is "derived as a part" of the named step, and a goal walk stops there.
+    3. Only the input-bearing argument decides derivedness — a reference on
+       any other argument leaves no `input_ref`, so the input stays what
+       the text readers say it is.
+
+    A goal reference names no ledger record, so it carries no provenance
+    about the ledger: derivedness and the marker gate read it as today's
+    typed text, and only rule 2 (a part of the goal stops a goal walk)
+    applies to it. Admission and replay re-resolve `input_ref` before any
+    reader sees it (`references.verify`).
+    """
+    ref = step.get('input_ref')
+    if not isinstance(ref, dict):
+        return None
+    whole = not ref.get('path')
+    if isinstance(ref.get('step'), str):
+        return ('step', ref['step'], whole)
+    if 'goal' in ref:
+        return ('goal', None, whole)
+    return None
+
+
+def _resume_anchor(source, current_input, input_ref):
+    """How an input resumes a branch marker's source step: ``'result'``
+    (it consumes the source's result), ``'input'`` (it restarts from the
+    source's recorded input, abandoning the step itself), or ``None``.
+
+    By record when the input cited a step: citing the source (whole or a
+    part of it) consumes its result; restarting is the same citation the
+    source's own input was made by. Only when the source's input was typed
+    is the restart a text comparison, because text is all that records it.
+    Typed input and goal references keep today's text comparison.
+    """
+    cited = _input_citation({'input_ref': input_ref})
+    if cited is not None and cited[0] == 'step':
+        if cited[1] == source.get('id'):
+            return 'result'
+        if source.get('input_ref') is not None:
+            return 'input' if input_ref == source.get('input_ref') else None
+        return ('input' if _chain_links(source.get('input'), current_input)
+                else None)
+    if _chain_links(source.get('result'), current_input):
+        return 'result'
+    if _chain_links(source.get('input'), current_input):
+        return 'input'
+    return None
+
+
 def _derived_part_source(step, earlier):
     """Id of the earlier CHECKED step that already asserted this step's input
     as a structural member of its own result, else ``None``.
@@ -350,6 +411,17 @@ def _derived_part_source(step, earlier):
     current = step.get('input')
     if current is None:
         return None
+    cited = _input_citation(step)
+    if cited is not None and cited[0] == 'step':
+        # by record: a part reference names its source (rule 2), under the
+        # same guard 1 a structural member gets — and only that step
+        if cited[2]:
+            return None
+        source = next((p for p in earlier if p.get('id') == cited[1]), None)
+        if source is None or (source.get('check') or {}).get(
+                'status') not in ('agree', 'exact'):
+            return None
+        return cited[1]
     for previous in earlier:
         if (previous.get('check') or {}).get('status') not in ('agree',
                                                                'exact'):
@@ -394,6 +466,14 @@ def _is_derived(step, earlier):
     current = step.get('input')
     if current is None:
         return True
+    cited = _input_citation(step)
+    if cited is not None and cited[0] == 'step':
+        # by record (rules 1 and 2): a whole reference is derived; a part
+        # reference is NOT derived here, so `premises` lists it with
+        # `derived_from` (`_derived_part_source`) as derived-as-a-part. A
+        # citation of a step outside `earlier` cannot happen after
+        # admission; it is read as the premise it would then be.
+        return cited[2] and any(p.get('id') == cited[1] for p in earlier)
     if step.get('continues') is True:
         return True
     for previous in earlier:
@@ -521,10 +601,8 @@ class Ledger(object):
         source = next((s for s in self.steps
                        if s.get('id') == args.get('from')), None)
         if (source is not None
-                and not _chain_links(source.get('result'),
-                                     target.get('input'))
-                and _chain_links(source.get('input'),
-                                 target.get('input'))):
+                and _resume_anchor(source, target.get('input'),
+                                   target.get('input_ref')) == 'input'):
             edge['anchor'] = 'input'
         return edge
 
@@ -592,6 +670,16 @@ class Ledger(object):
             raise ValueError('only successful results are recorded')
         if goal is not None and self.get_claim(goal) is None:
             raise ValueError(f'unknown goal {goal!r}')
+        if result.get('refs') or result.get('input_ref') is not None:
+            # Admission mirrors replay, and comes FIRST, so no reader below
+            # (the marker gate, the edge anchor) sees an `input_ref` that
+            # does not re-resolve to this step's own arguments and input.
+            import references
+            reference_error = references.verify(result, self.steps)
+            if reference_error:
+                raise ValueError(
+                    f'reference invalid: {reference_error}; a step that '
+                    'would fail replay is not recorded')
         n = len(self.steps) + 1
         pending_branch = self._pending_branch(goal, run)
         if pending_branch is not None:
@@ -599,10 +687,8 @@ class Ledger(object):
             source = next((s for s in self.steps
                            if s.get('id') == source_id), None)
             if (source is None
-                    or not (_chain_links(source.get('result'),
-                                         result.get('input'))
-                            or _chain_links(source.get('input'),
-                                            result.get('input')))):
+                    or _resume_anchor(source, result.get('input'),
+                                      result.get('input_ref')) is None):
                 raise ValueError(
                     f'{result.get("op", "step")} input does not resume '
                     f'branch marker {pending_branch["id"]} from '
@@ -643,6 +729,13 @@ class Ledger(object):
             step['terms'] = result['terms']
         if result.get('sources'):
             step['sources'] = result['sources']
+        # Where referenced arguments came from (`references.py`): outside
+        # the step hash, like `sources`, and re-resolved below exactly as
+        # replay re-resolves them.
+        if result.get('refs'):
+            step['refs'] = result['refs']
+        if result.get('input_ref') is not None:
+            step['input_ref'] = result['input_ref']
         if result.get('solutions') is not None:
             step['solutions'] = list(result['solutions'])
         if result.get('unknowns') is not None:
@@ -843,7 +936,14 @@ class Ledger(object):
         # The named records must form one chain. Assembly records may join
         # branches explicitly through their persisted source ids.
         for previous, current in zip(selected, selected[1:]):
-            connected = _eq_yes(previous['result'], current.get('input'))
+            cited = _input_citation(current)
+            if cited is not None and cited[0] == 'step':
+                # by record: only a WHOLE reference to the previous step is
+                # a chain edge (rule 1); a part reference never is (rule 2),
+                # and a twin with the same text is not the step cited
+                connected = cited[2] and cited[1] == previous['id']
+            else:
+                connected = _eq_yes(previous['result'], current.get('input'))
             if not connected and previous['id'] not in _source_ids(current):
                 raise ValueError(
                     f'{current["id"]} does not continue from '
@@ -1147,6 +1247,17 @@ class Ledger(object):
                 seen[step['id']] = step
                 replayed_steps.append(step)
                 continue
+            if 'refs' in step or 'input_ref' in step:
+                # mirror of record()'s admission, and FIRST, so no reader
+                # below sees an `input_ref` that does not re-resolve: every
+                # reference must give, against the steps replayed so far,
+                # the argument text the tactic is about to be re-run with
+                import references
+                reference_error = references.verify(step, replayed_steps)
+                if reference_error:
+                    return {'status': 'failed', 'step': step['id'],
+                            'reason': f'reference invalid: '
+                                      f'{reference_error}'}
             pending_branches = self._pending_branches_in(
                 replayed_steps, step.get('goal'), step.get('run'))
             if pending_branches:
@@ -1155,10 +1266,9 @@ class Ledger(object):
                     source = seen.get(source_id)
                     # mirror of record()'s resume gate: identical comparator
                     if (source is None
-                            or not (_chain_links(source.get('result'),
-                                                 step.get('input'))
-                                    or _chain_links(source.get('input'),
-                                                    step.get('input')))):
+                            or _resume_anchor(source, step.get('input'),
+                                              step.get('input_ref'))
+                            is None):
                         return {
                             'status': 'failed', 'step': step.get('id', '?'),
                             'reason': (f'branch edge invalid: '

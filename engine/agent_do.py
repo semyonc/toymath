@@ -29,6 +29,7 @@ import cell_input
 import context_prewarm
 import observability
 import primitives
+import references
 import stop_nudge
 import strategy_routes
 import tactic_registry
@@ -989,6 +990,22 @@ def make_api(session):
             expr: LaTeX expression or relation already established in the
                 shared ledger.
         """
+        cited = None
+        if references.is_reference(expr):
+            # `@s27` names the step itself: no spelling to match, so the
+            # selection cites that step directly. The goal gate below runs
+            # unchanged. A prove-mode run designates only its concluded
+            # claim's endpoint, so there the cited text goes down the
+            # ordinary path and the claim gate decides.
+            try:
+                with session._lock:
+                    steps = list(session.ledger.steps)
+                cited = references.cited_result(expr, steps)
+            except references.RefusedReference as exc:
+                session.note_refusal()
+                return json.dumps({'ok': False, 'op': 'set_result',
+                                   'error': str(exc)}, ensure_ascii=False)
+            expr = cited['result']
         try:
             primitives.parse_latex(expr, allow_derivative=True)
         except primitives.PrimitiveError as exc:
@@ -998,7 +1015,11 @@ def make_api(session):
         mapped = session.root_statement_endpoint(expr)
         if mapped is not None:
             expr = mapped
-        provenance = session.designate_result(expr)
+        if cited is not None and session.proof_claim_id is None:
+            provenance = {'status': 'verified', 'source': 'ledger',
+                          'step': cited['id'], 'method': 'reference'}
+        else:
+            provenance = session.designate_result(expr)
         if provenance is not None and not _reaches_chain_goal(
                 session, provenance):
             # Admission mirrors the command closure gate: any saved command

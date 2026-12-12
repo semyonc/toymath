@@ -438,9 +438,17 @@ def _chains_to_goal(steps, final_id, goal_latex):
     goal is established by a `differentiate` step of the same variable
     whose own operand covers the goal's — see `_differentiate_establishes`.
     `covers_goal` cannot answer that question because it reads expressions
-    only, and `d/dx X` restates X in no expression sense at all."""
+    only, and `d/dx X` restates X in no expression sense at all.
+
+    The back-walk reads a step's recorded ``input_ref`` BEFORE any text
+    (`ledger._input_citation`), after the unchanged root tests: a whole
+    step reference names the predecessor, a part reference (of a step or
+    of the goal) stops the walk, and only typed input falls back to
+    `_chain_links`. The walk never leaves ``steps``: a citation of a step
+    outside them is no predecessor, as typed text with no in-scope link
+    has none."""
     import primitives
-    from ledger import _chain_links
+    from ledger import _chain_links, _input_citation
     transforming = [s for s in steps if s.get('result') is not None]
     if not transforming:
         return False
@@ -456,6 +464,21 @@ def _chains_to_goal(steps, final_id, goal_latex):
         if (goal_derivative is not None
                 and _differentiate_establishes(cur, goal_derivative)):
             return True
+        cited = _input_citation(cur)
+        if cited is not None and not cited[2]:
+            # a part reference (of a step or of the goal) is a provenance
+            # edge, never a chain edge: a checked result about one piece
+            # must not close the whole
+            return False
+        if cited is not None and cited[0] == 'step':
+            # a whole reference IS the edge, by record: the predecessor is
+            # the step it names — not the last one whose text links, which
+            # may be a same-text twin on a dead line. A step outside the
+            # walked steps (an earlier run sharing the ledger) is no
+            # predecessor, exactly as a typed input with no in-scope link
+            # has none: the walk never leaves the run.
+            cur = by_id.get(cited[1])
+            continue
         prev = None
         for s in transforming:
             if s['id'] == cur['id']:

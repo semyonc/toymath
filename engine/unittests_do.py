@@ -8253,5 +8253,489 @@ class TestLiveCodex(LiveRun, unittest.TestCase):
             self.assertEqual(ledger.replay()['status'], 'verified')
 
 
+class TestReferences(unittest.TestCase):
+    """References through the do! API: `set_result('@s27')`, and one
+    hand-written derivation run twice, arguments typed and by reference."""
+
+    def _api(self, goal=None):
+        session = DoSession()
+        session.chain_goal = goal
+        return session, make_api(session)
+
+    @staticmethod
+    def _run(api, name, *argv):
+        return json.loads(api['run_tactic'](name, list(argv)))
+
+    def test_set_result_cites_a_step_directly(self):
+        session, api = self._api()
+        step = self._run(api, 'expand', '(x+1)^2')
+        rec = json.loads(api['set_result']('@s1'))
+        self.assertTrue(rec['ok'], rec.get('error'))
+        self.assertEqual(rec['result'], step['result'])
+        self.assertEqual(rec['provenance'], {
+            'status': 'verified', 'source': 'ledger', 'step': 's1',
+            'method': 'reference'})
+        self.assertEqual(session.result_override, step['result'])
+        self.assertEqual(session.ledger.selections[-1]['provenance'],
+                         rec['provenance'])
+        self.assertEqual(session.ledger.replay()['status'], 'verified')
+
+    def test_twin_results_stay_distinct_by_reference(self):
+        # two steps with the same result text: typed text can only name the
+        # newest, a reference names the step it means
+        session, api = self._api()
+        first = self._run(api, 'expand', '(x+1)^2')
+        second = self._run(api, 'expand', 'x^2+2x+1')
+        self.assertEqual(first['result'], second['result'])
+        typed = json.loads(api['set_result'](first['result']))
+        self.assertEqual(typed['provenance']['step'], 's2')
+        cited = json.loads(api['set_result']('@s1'))
+        self.assertEqual(cited['provenance']['step'], 's1')
+        self.assertEqual(session.ledger.replay()['status'], 'verified')
+
+    def test_set_result_refuses_what_is_not_a_whole_recorded_result(self):
+        import references
+        session, api = self._api()
+        self._run(api, 'apply', 'x^2=4', '-', '4')
+        session.ledger.record_comment('a note')                # s2
+        for spelling, needle in (
+                ('@s1.lhs', 'part of one'),
+                ('@s1.term[0]', 'part of one'),
+                ('@goal', 'requested expression'),
+                ('@s9', "unknown step 's9'"),
+                ('@s2', 'not a transforming step'),
+                ('@result', references.USAGE)):
+            before = session._last_refusal
+            rec = json.loads(api['set_result'](spelling))
+            self.assertFalse(rec['ok'], spelling)
+            self.assertIn(needle, rec['error'], spelling)
+            # a refused designation, like every other set_result refusal
+            self.assertGreater(session._last_refusal, before, spelling)
+            self.assertTrue(session.refusal_in_the_way(), spelling)
+        self.assertEqual(session.ledger.selections, [])
+
+    def test_the_goal_gate_runs_unchanged(self):
+        session, api = self._api(goal='(x+1)^2')
+        self._run(api, 'expand', '@goal')
+        self._run(api, 'expand', '(y+1)^2')
+        refused = json.loads(api['set_result']('@s2'))
+        self.assertFalse(refused['ok'])
+        self.assertIn('not connected', refused['error'])
+        accepted = json.loads(api['set_result']('@s1'))
+        self.assertTrue(accepted['ok'], accepted.get('error'))
+        self.assertEqual(accepted['provenance']['method'], 'reference')
+
+    def test_prove_mode_designates_through_the_claim(self):
+        session, api = self._api()
+        claim = session.claim('(x+1)^2 = x^2+2x+1', root=True)
+        self._run(api, 'expand', '(x+1)^2')
+        open_ = json.loads(api['set_result']('@s1'))
+        self.assertFalse(open_['ok'])
+        self.assertIn('root claim is still open', open_['error'])
+        self.assertTrue(json.loads(api['conclude'](claim['id'],
+                                                   ['s1']))['ok'])
+        rec = json.loads(api['set_result']('@s1'))
+        self.assertTrue(rec['ok'], rec.get('error'))
+        self.assertEqual(rec['provenance']['source'], 'claim')
+        self.assertEqual(session.ledger.replay()['status'], 'verified')
+
+    GOAL = r'\int \frac {dx} (x^{\frac 1 2} + x^{\frac 1 3})'
+
+    def _root_substitution(self, by_reference):
+        """A hand-written derivation (a root substitution, a partial
+        fraction rewrite, a linearity split, four antiderivatives with a
+        fallback rule, an assembly, the back-substitution).
+
+        Typed: every argument is the text the previous reply showed, as a
+        model would copy it. By reference: the same arguments are cited.
+        """
+        session, api = self._api(goal=self.GOAL)
+        api['load_skill']('integration')
+
+        def run(name, *argv):
+            rec = self._run(api, name, *argv)
+            return rec
+
+        def cite(rec):
+            return ('@' + rec['step']['id']) if by_reference \
+                else rec['result']
+
+        def step_id(rec):
+            return ('@' if by_reference else '') + rec['step']['id']
+
+        problem = '@goal' if by_reference else self.GOAL
+        inner = run('integrate_substitute', problem, 'x',
+                    r'x^{\frac{1}{6}}', 'u', r'\frac{6u^3}{u+1}')
+        self.assertTrue(inner['ok'], inner.get('error'))
+        rewritten = run('integrate_rewrite', cite(inner), 'u',
+                        r'6u^2-6u+6-\frac{6}{u+1}')
+        split = run('integrate_linearity', cite(rewritten), 'u')
+        self.assertTrue(split['ok'], split.get('error'))
+        parts = []
+        for index, text in enumerate(split['integrals']):
+            piece = (f'@{split["step"]["id"]}.piece[{index}]'
+                     if by_reference else text)
+            antiderivative = None
+            for rule in ('integrate_power_rule', 'integrate_table'):
+                attempt = run(rule, piece, 'u')
+                if attempt['ok']:
+                    antiderivative = attempt
+                    break
+            if antiderivative is None:
+                shifted = run('integrate_substitute', piece, 'u', 'u+1',
+                              'v', r'\frac{6}{v}')
+                table = run('integrate_table', cite(shifted), 'v')
+                antiderivative = run('substitute', cite(table), 'v', 'u+1')
+            self.assertTrue(antiderivative['ok'],
+                            antiderivative.get('error'))
+            part = run('substitute', cite(antiderivative), 'C', '0')
+            self.assertTrue(part['ok'], part.get('error'))
+            parts.append(part)
+        assembled = run('integrate_assemble', step_id(split),
+                        *[step_id(part) for part in parts])
+        self.assertTrue(assembled['ok'], assembled.get('error'))
+        back = run('substitute', cite(assembled), 'u', r'x^{\frac{1}{6}}')
+        final = run('expand', cite(back))
+        self.assertTrue(final['ok'], final.get('error'))
+        selected = json.loads(api['set_result'](cite(final)))
+        self.assertTrue(selected['ok'], selected.get('error'))
+        return session, selected
+
+    def test_a_derivation_records_the_same_steps_typed_and_by_reference(
+            self):
+        typed, typed_selection = self._root_substitution(False)
+        cited, cited_selection = self._root_substitution(True)
+
+        def spine(session):
+            return [(s['op'], s.get('input'), s.get('result'))
+                    for s in session.ledger.steps]
+        self.assertEqual(len(spine(typed)), 16)
+        self.assertEqual(spine(typed), spine(cited))
+        self.assertEqual(typed_selection['provenance']['step'],
+                         cited_selection['provenance']['step'])
+        self.assertEqual(cited_selection['provenance']['method'],
+                         'reference')
+        for session in (typed, cited):
+            self.assertEqual(session.ledger.replay()['status'], 'verified')
+
+        # the typed run keeps today's record exactly
+        for step in typed.ledger.steps:
+            self.assertNotIn('refs', step)
+            self.assertNotIn('input_ref', step)
+        # the cited run records where every cited input came from
+        input_refs = {s['id']: s.get('input_ref')
+                      for s in cited.ledger.steps}
+        self.assertEqual(input_refs['s1'], {'goal': self.GOAL, 'path': []})
+        self.assertEqual(input_refs['s2'], {'step': 's1', 'path': []})
+        self.assertEqual(input_refs['s4'],
+                         {'step': 's3', 'path': [['piece', 0]]})
+        self.assertEqual(input_refs['s10'],
+                         {'step': 's3', 'path': [['piece', 3]]})
+        # the assembly took step ids: `sources` already records them
+        self.assertIsNone(input_refs['s14'])
+        self.assertEqual(cited.ledger.steps[13]['sources'],
+                         typed.ledger.steps[13]['sources'])
+        self.assertEqual(sum(ref is not None
+                             for ref in input_refs.values()), 15)
+
+
+class TestReferenceReaders(unittest.TestCase):
+    """The chain readers read a recorded `input_ref` first, and today's text
+    comparison only for typed input. Each of the three rules has a test that
+    fails if the rule is broken; typed counterparts sit beside the
+    referenced ones so the difference stays documented."""
+
+    GOAL = '(x+1)^2'
+
+    def _run_session(self, goal=GOAL, ledger=None, skills=()):
+        session = DoSession(ledger=ledger)
+        session.chain_goal = goal
+        session.loaded_skills.update(skills)
+        api = make_api(session)
+
+        def run(name, *argv):
+            record = json.loads(api['run_tactic'](name, list(argv)))
+            self.assertTrue(record['ok'], (name, record.get('error')))
+            return record
+        return session, api, run
+
+    @staticmethod
+    def _designate(api, spelling):
+        return json.loads(api['set_result'](spelling))
+
+    # -- rule 1: a whole reference is a chain edge -------------------------
+
+    def test_a_twin_is_walked_through_the_step_cited(self):
+        from expr_commands import _chains_to_goal
+        answers = {}
+        for mode in ('typed', 'cited'):
+            session, api, run = self._run_session()
+            live = run('expand', '@goal')                     # s1
+            dead = run('rewrite_as', '(x+2)^2-2x-3', 'x^{2}+2x+1')  # s2
+            self.assertEqual(live['result'], dead['result'])  # twins
+            run('substitute',
+                live['result'] if mode == 'typed' else '@s1', 'x', '2')
+            answers[mode] = (
+                _chains_to_goal(session.new_steps(), 's3', self.GOAL),
+                self._designate(api, '@s3').get('ok'))
+        # typed text can only be linked to the NEWEST same-text step, the
+        # dead one; the reference is walked through the step it names
+        self.assertEqual(answers['typed'], (False, False))
+        self.assertEqual(answers['cited'], (True, True))
+
+    def test_a_retyped_spelling_severs_the_chain_a_reference_keeps(self):
+        refusals = {}
+        for mode in ('typed', 'cited'):
+            session, api, run = self._run_session()
+            run('expand', '@goal')                            # x^{2}+2x+1
+            step = run('substitute',
+                       '1+2x+x^2' if mode == 'typed' else '@s1', 'x', '2')
+            refusals[mode] = self._designate(api, step['result']).get(
+                'error')
+        self.assertIn('not connected', refusals['typed'])
+        self.assertIsNone(refusals['cited'])
+
+    def test_a_whole_reference_connects_a_conclusion_by_record(self):
+        outcomes = {}
+        for cite in ('typed', '@s1', '@s2'):
+            session, api, run = self._run_session(goal=None)
+            claim = session.claim('(x+1)^2 = x^2+2x+1', root=True)
+            run('expand', '(x+1)^2')                          # s1
+            run('rewrite_as', '(x+2)^2-2x-3', 'x^{2}+2x+1')   # s2, twin
+            run('rewrite_as', 'x^{2}+2x+1' if cite == 'typed' else cite,
+                '1+2x+x^2')                                   # s3
+            outcomes[cite] = json.loads(
+                api['conclude'](claim['id'], ['s1', 's3']))
+            if outcomes[cite]['ok']:
+                self.assertEqual(session.ledger.replay()['status'],
+                                 'verified')
+        self.assertTrue(outcomes['typed']['ok'])
+        self.assertTrue(outcomes['@s1']['ok'])
+        # the same text, cited from the twin: s3 does not continue s1
+        self.assertFalse(outcomes['@s2']['ok'])
+        self.assertIn('does not continue from s1', outcomes['@s2']['error'])
+
+    def test_a_whole_reference_is_derived_by_record(self):
+        session, api, run = self._run_session()
+        run('expand', '@goal')                                # s1
+        run('substitute', '@s1', 'x', '2')                    # s2
+        stated = [p['step'] for p in session.ledger.premises()]
+        self.assertEqual(stated, ['s1'])      # the goal itself is stated
+
+    # -- rule 2: a part reference is provenance, never a chain edge -------
+
+    INTEGRAL = r'\int \left(x^2 + 2x\right) \, dx'
+
+    def test_a_part_reference_does_not_close_the_goal(self):
+        from expr_commands import _chains_to_goal
+        session, api, run = self._run_session(goal=self.INTEGRAL,
+                                              skills=('integration',))
+        run('integrate_linearity', '@goal', 'x')              # s1
+        run('integrate_power_rule', '@s1.piece[0]', 'x')      # s2
+        # walking the cited step as if it were the edge WOULD close it:
+        # s1's input is the goal itself
+        self.assertTrue(_chains_to_goal(session.new_steps(), 's1',
+                                        self.INTEGRAL))
+        self.assertFalse(_chains_to_goal(session.new_steps(), 's2',
+                                         self.INTEGRAL))
+        refused = self._designate(api, '@s2')
+        self.assertIn('not connected', refused['error'])
+
+    def test_a_part_of_the_goal_does_not_close_the_goal(self):
+        import copy
+        from expr_commands import _chains_to_goal
+        goal = 'x^2+x^2-x^2'
+        session, api, run = self._run_session(goal=goal)
+        whole = run('expand', '@goal')                        # s1: x^{2}
+        part = run('substitute', '@goal.term[0]', 'x', '2')   # s2
+        self.assertEqual(part['input'], whole['result'])      # same text
+        self.assertIn('not connected', self._designate(api, '@s2')['error'])
+        # typed, the same text links s1, whose input is the goal: the
+        # citation is what says the input was one term, not the whole
+        typed = copy.deepcopy(session.new_steps())
+        del typed[1]['input_ref']
+        self.assertTrue(_chains_to_goal(typed, 's2', goal))
+        self.assertFalse(_chains_to_goal(session.new_steps(), 's2', goal))
+
+    def test_a_part_reference_is_derived_as_a_part(self):
+        from ledger import split_premises
+        session, api, run = self._run_session(goal=self.INTEGRAL,
+                                              skills=('integration',))
+        run('integrate_linearity', '@goal', 'x')              # s1
+        run('integrate_power_rule', '@s1.piece[1]', 'x')      # s2
+        stated, parts = split_premises(session.ledger.premises())
+        self.assertEqual([p['step'] for p in stated], ['s1'])
+        self.assertEqual(parts, [{'step': 's2',
+                                  'input': '\\int 2x \\, d x',
+                                  'derived_from': 's1'}])
+
+    def test_a_part_reference_never_connects_a_conclusion(self):
+        session, api, run = self._run_session(goal=None)
+        claim = session.claim('x^2+2x = 0', root=True)
+        run('apply', 'x^2+2x = 0', '-', '0')                  # s1
+        run('expand', '@s1.lhs')                              # s2
+        refused = json.loads(api['conclude'](claim['id'], ['s1', 's2']))
+        self.assertFalse(refused['ok'])
+        self.assertIn('does not continue from s1', refused['error'])
+
+    # -- rule 3: only the input-bearing argument decides derivedness ------
+
+    def test_a_reference_on_another_argument_leaves_the_input_stated(self):
+        session, api, run = self._run_session()
+        run('expand', '@goal')                                # s1
+        typed_input = run('substitute', 'y^2+1', 'y', '@s1')  # s2
+        self.assertNotIn('input_ref', typed_input)
+        self.assertIn('value', typed_input['refs'])
+        stated = [p['step'] for p in session.ledger.premises()]
+        self.assertEqual(stated, ['s1', 's2'])
+
+    def test_system_assemble_keeps_its_stated_target(self):
+        from ledger import split_premises
+        session, api, run = self._run_session(goal=None,
+                                              skills=('equations',))
+        run('expand', 'A + 1 - 1 = 3 - 1')                    # s1: A=2
+        run('expand', 'B + 2 - 2 = 7 - 2')                    # s2: B=5
+        record = run('system_assemble', 'A + B = 7', '@s1', '@s2')
+        # the steps are cited as STEP ids (sources), never as the input
+        self.assertEqual(record['sources'], {'assignments': ['s1', 's2']})
+        self.assertNotIn('input_ref', record)
+        stated, _ = split_premises(session.ledger.premises())
+        self.assertIn('A + B = 7', [p['input'] for p in stated])
+
+    # -- the branch marker -------------------------------------------------
+
+    def test_the_marker_gate_reads_the_citation(self):
+        session, api, run = self._run_session()
+        run('expand', '@goal')                                # s1
+        run('substitute', '@s1', 'x', '2')                    # s2
+        api['comment']('try another value', 's1')             # s3
+        resumed = run('substitute', '@s1', 'x', '3')          # s4
+        self.assertNotIn('anchor', session.ledger.steps[-1]['exploration'])
+        api['comment']('abandon s4 itself', 's4')             # s5
+        run('substitute', '@s1', 'x', '5')                    # s6: restart
+        self.assertEqual(session.ledger.steps[-1]['exploration']['anchor'],
+                         'input')
+        api['comment']('resume s6', 's6')                     # s7
+        wrong = json.loads(api['run_tactic']('expand', ['@s2']))
+        self.assertFalse(wrong['ok'])
+        self.assertIn('does not resume branch marker s7', wrong['error'])
+        self.assertEqual(resumed['input'], session.ledger.steps[0]['result'])
+        self.assertEqual(session.ledger.replay()['status'], 'verified')
+
+    def test_a_marker_is_not_resumed_by_citing_a_twin(self):
+        outcomes = {}
+        for cite in ('typed', '@s1', '@s2'):
+            session, api, run = self._run_session()
+            live = run('expand', '@goal')                     # s1
+            run('rewrite_as', '(x+2)^2-2x-3', 'x^{2}+2x+1')   # s2, twin
+            api['comment']('back to s1', 's1')                # s3
+            outcomes[cite] = json.loads(api['run_tactic'](
+                'substitute',
+                [live['result'] if cite == 'typed' else cite, 'x', '2']))
+        self.assertTrue(outcomes['typed']['ok'])      # today: text resumes
+        self.assertTrue(outcomes['@s1']['ok'])
+        self.assertFalse(outcomes['@s2']['ok'])       # same text, not s1
+        self.assertIn('does not resume branch marker s3',
+                      outcomes['@s2']['error'])
+
+    # -- tampering, at reader level ---------------------------------------
+
+    def test_an_input_ref_edited_to_reroute_the_walk_fails_replay(self):
+        from expr_commands import _chains_to_goal
+        session, api, run = self._run_session()
+        run('expand', '@goal')                                # s1, live
+        run('expand', '(y+1)^2')                              # s2, dead
+        run('substitute', '@s1', 'x', '2')                    # s3
+        path = os.path.join(tempfile.mkdtemp(), 'reroute.json')
+        session.ledger.save(path)
+        with open(path, encoding='utf-8') as fh:
+            data = json.load(fh)
+        rerouted = {'step': 's2', 'path': []}
+        data['steps'][2]['input_ref'] = rerouted
+        data['steps'][2]['refs']['expr'] = rerouted
+        # the edit matters to the reader ...
+        self.assertTrue(_chains_to_goal(session.ledger.steps, 's3',
+                                        self.GOAL))
+        self.assertFalse(_chains_to_goal(data['steps'], 's3', self.GOAL))
+        # ... and replay refuses it before any reader runs
+        with open(path, 'w', encoding='utf-8') as fh:
+            json.dump(data, fh)
+        report = Ledger(path).replay()
+        self.assertEqual(report['status'], 'failed')
+        self.assertEqual(report['step'], 's3')
+        self.assertTrue(report['reason'].startswith('reference invalid'))
+
+    def test_a_reference_swapped_to_a_same_text_twin_replays_verified(self):
+        # ACCEPTED PROPERTY, pinned so that changing it is a decision: a
+        # saved reference edited to name a step with character-identical
+        # result text still re-resolves, so replay verifies it, and the
+        # goal walk read from that file follows the twin. The edit cannot
+        # name a step whose result differs (the test above), and every step
+        # is still re-run; it chooses between two true citations. Hashing
+        # `input_ref` would not close it: the step hash is an unkeyed label
+        # replay never compares for a transforming step, and one checked
+        # step would get two identities by how its input arrived.
+        from expr_commands import _chains_to_goal
+        session, api, run = self._run_session()
+        live = run('expand', '@goal')                         # s1, live
+        dead = run('rewrite_as', '(x+2)^2-2x-3', 'x^{2}+2x+1')  # s2, twin
+        self.assertEqual(live['result'], dead['result'])
+        run('substitute', '@s1', 'x', '2')                    # s3
+        hashes = [step['hash'] for step in session.ledger.steps]
+        path = os.path.join(tempfile.mkdtemp(), 'twin.json')
+        session.ledger.save(path)
+        with open(path, encoding='utf-8') as fh:
+            data = json.load(fh)
+        swapped = {'step': 's2', 'path': []}
+        data['steps'][2]['input_ref'] = swapped
+        data['steps'][2]['refs']['expr'] = swapped
+        with open(path, 'w', encoding='utf-8') as fh:
+            json.dump(data, fh)
+        loaded = Ledger(path)
+        self.assertEqual(loaded.replay()['status'], 'verified')
+        # nothing the hash covers moved ...
+        self.assertEqual([step['hash'] for step in loaded.steps], hashes)
+        # ... but the walk read from the edited file follows the twin
+        self.assertTrue(_chains_to_goal(session.ledger.steps, 's3',
+                                        self.GOAL))
+        self.assertFalse(_chains_to_goal(loaded.steps, 's3', self.GOAL))
+
+    # -- scope: the walk never leaves the run ------------------------------
+
+    def test_a_citation_outside_the_run_is_no_predecessor(self):
+        from expr_commands import _chains_to_goal
+        ledger = Ledger()
+        _, _, run1 = self._run_session(ledger=ledger)
+        first = run1('expand', '@goal')                       # s1, run 1
+        later, api, run = self._run_session(ledger=ledger)
+        run('substitute', '@s1', 'x', '2')                    # s2, run 2
+        self.assertIn('not connected', self._designate(api, '@s2')['error'])
+        # widening the walk to the whole ledger WOULD close this run's goal
+        # on the first run's work — the reason it is not widened
+        self.assertTrue(_chains_to_goal(ledger.steps, 's2', self.GOAL))
+        # and typed text behaves the same way: no in-run predecessor
+        typed, typed_api, typed_run = self._run_session(ledger=ledger)
+        typed_run('substitute', first['result'], 'x', '2')    # s3, run 3
+        self.assertIn('not connected',
+                      self._designate(typed_api, '@s3')['error'])
+        self.assertEqual(ledger.replay()['status'], 'verified')
+
+    def test_a_citation_of_an_earlier_runs_twin_names_that_twin(self):
+        ledger = Ledger()
+        _, _, run1 = self._run_session(ledger=ledger)
+        first = run1('expand', '@goal')                       # s1, run 1
+        session, api, run = self._run_session(ledger=ledger)
+        run('expand', '@goal')                                # s2, in-run twin
+        run('substitute', '@s1', 'x', '2')                    # s3 cites run 1
+        run('substitute', first['result'], 'x', '7')          # s4 typed
+        # the citation names the other run's step, which the walk does not
+        # enter; the same text typed links the in-run twin
+        self.assertIn('not connected', self._designate(api, '@s3')['error'])
+        self.assertTrue(self._designate(api, '@s4')['ok'])
+        self.assertTrue(json.loads(api['run_tactic'](
+            'substitute', ['@s2', 'x', '2']))['ok'])          # s5
+        self.assertTrue(self._designate(api, '@s5')['ok'])
+
+
 if __name__ == '__main__':
     unittest.main()

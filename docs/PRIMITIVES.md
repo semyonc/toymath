@@ -340,6 +340,68 @@ The final glue check certifies only the expression assembled from already
 recorded sub-results. Composition depth does not turn prose or retyped values
 into evidence.
 
+### References
+
+A tactic argument may name a recorded result instead of retyping it:
+`@s12` (step `s12`'s result), `@s12.lhs`/`.rhs`, `@s12.row[i]`,
+`@s12.piece[i]`, `@s12.term[i]` (0-based, chainable), and `@goal` (the
+committed command's typed input). `engine/references.py` holds the grammar,
+and `tactic_registry.invoke_agent` is the one place that resolves it: the
+engine substitutes its own recorded string, so tactics and agent handlers
+still receive plain strings. An argument that names a step (a `STEP`
+metavar) takes `@s12` as the id `s12`. Any other `@` string is refused with
+a usage message and never reaches the parser.
+
+The selectors are existing structural readers — `_relation_parts`,
+`_structural_members`, the step's persisted pieces — plus one new reader,
+`term`, which is refused unless the summands add back up to the whole. They
+are part of the replay contract, so their outputs are pinned by golden tests.
+
+A step records where each referenced argument came from in two fields
+outside the step hash, like `sources`: `refs` (by argument name) and
+`input_ref` (when the argument that became the step's `input` was a
+reference, decided by string identity). `Ledger.record` and `replay` both
+re-resolve every entry and refuse a step whose argument text differs, so a
+reference edited to another step, or argument text edited under an intact
+reference, fails replay. A ledger without these fields replays exactly as
+before. `set_result('@s27')` designates that step directly (provenance
+method `reference`); a part reference is refused, and the goal gate is
+unchanged. A reference is always an id: never resolve one by text linking,
+because `_chain_links` is symmetric and would swap a wrapper for its body.
+
+The ledger's chain readers read `input_ref` before any text, and use today's
+text comparison only for typed input:
+
+- a **whole** step reference is a chain edge. The goal gate walks to the
+  step it names, a conclusion's consecutive steps connect through it, and a
+  branch marker is resumed by citing its source. A same-text twin on a dead
+  line is not the step cited, and a respelling of a cited result does not
+  break the chain, because the reference is not text;
+- a **part** reference (`@s3.piece[0]`, `@goal.term[1]`) is a provenance
+  edge, never a chain edge. `premises()` lists its input as derived from the
+  named step (`derived_from`, when that step was checked), and a goal walk
+  stops there: a checked result about one piece never closes the whole;
+- only the argument that became the step's `input` decides derivedness. A
+  reference on another argument (`substitute`'s value, `system_assemble`'s
+  `STEP` ids) leaves the input as the text readers say it is, so a typed
+  target stays a stated premise.
+
+A `@goal` reference names no ledger record, so derivedness and the marker
+gate read it as typed text; only the part rule applies to it. The goal walk
+stays within the run's own steps: a citation of an earlier run's step is no
+predecessor, exactly as typed text with no in-run link has none.
+
+What the reference check does and does not establish. A recorded reference
+that survives `record` and `replay` is a true statement: the argument the
+tactic is re-run with is, character for character, the named step's recorded
+result (or the named part of it). It does not single out one step among
+several whose result text is identical. A saved ledger in which a reference
+is edited to name such a twin still replays as verified, and the goal walk
+read from that file follows the twin. This is an accepted property: both
+citations are true, every step is still re-run, and the references stay
+outside the step hash so that a typed step and the same step taken by
+reference keep one hash.
+
 Notebook commands declare parser-owned `input`/`output` types in their
 frontmatter. This separates two questions the older `expr: true` flag
 conflated: whether a command returns a spliceable mathematical value, and

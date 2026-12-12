@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 import primitives
+import references
 from tactics import core
 import decisions
 from tactics import differentiation
@@ -1500,12 +1501,66 @@ def invoke_agent(name, argv, context, require_loaded=True):
     if not isinstance(argv, list):
         return _error(name, 'arguments must be an ordered list of strings')
     try:
+        argv, refs = _resolve_references(spec, argv, context)
+    except references.RefusedReference as exc:
+        return _error(name, str(exc))
+    try:
         values = _parse_ordered(spec, argv, 'agent')
     except ValueError as exc:
         return _error(name, f'{exc}; usage: {usage(spec, "agent")}')
     result = (spec.agent_handler(context, values)
               if spec.agent_handler is not None else _call(spec, values))
+    if refs and result.get('ok') and result.get('op') in TRANSFORMING_OPS:
+        result = references.annotate(
+            result, refs, [arg.name for arg in spec.agent_args])
     return context.record(result)
+
+
+def _resolve_references(spec, argv, context):
+    """Replace every reference in ``argv`` by the engine's own text.
+
+    The ONE resolution seam: tactic functions and agent handlers receive
+    strings, as they always have. Returns the new argument list and
+    ``{name: (entry, resolved text)}`` for every argument that arrived as a
+    reference. An argument whose metavar names a STEP takes ``@s12`` as the
+    id ``s12`` — the id already is the citation, and the handler's
+    ``sources`` record it — so it adds no entry. Positions past the
+    declared arguments are left for ``_parse_ordered`` to refuse.
+    """
+    if not any(references.is_reference(value) for value in argv):
+        return argv, {}
+    steps = _steps(context)
+    if steps is None:
+        raise references.RefusedReference(
+            'a reference names a recorded step, and there is no session '
+            'ledger to look it up in')
+    goal = getattr(context, 'chain_goal', None)
+    argspecs = spec.agent_args
+    out = list(argv)
+    refs = {}
+    for position, value in enumerate(argv):
+        if not references.is_reference(value):
+            continue
+        if position < len(argspecs):
+            arg = argspecs[position]
+        elif argspecs and argspecs[-1].nargs in ('+', '*'):
+            arg = argspecs[-1]
+        else:
+            continue
+        reference = references.parse(value)
+        if 'STEP' in arg.metavar.upper():
+            out[position] = references.resolve_step_id(reference, steps)
+            continue
+        if arg.nargs in ('+', '*'):
+            # no tactic takes a variadic expression list from the agent
+            # today; one that does needs an indexed `refs` key first
+            raise references.RefusedReference(
+                f'{arg.metavar} does not take a reference')
+        text = references.resolve(reference, steps, goal=goal)
+        out[position] = text
+        refs[arg.name] = (reference.entry(goal if reference.is_goal
+                                          else None), text)
+    return out, refs
 
 
 def invoke_cli(name, values, context=None):
