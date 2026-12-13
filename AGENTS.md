@@ -45,6 +45,7 @@ Two layers coexist:
 | `engine/cell_input.py` | Read-only readings of a cell's raw source: how it splits into statements, and what it renders as in the notebook |
 | `engine/expr_commands.py`, `engine/prompt_commands.py` | Composite/inline command resolution; notebook prompt-commands loaded from `commands/*.md` |
 | `engine/plot_sandbox.py` | Sandboxed figure backends for `do!`: Python under Pyodide/Deno (`pyodide_runner.mjs`), TeX under node-tikzjax (`tikz_runner.mjs`) |
+| `engine/script_sandbox.py`, `engine/script_runner.mjs`, `engine/script_library.py` | Script cells: `ScriptHost` owns one persistent Deno + Pyodide process per run and serves each frame of its synchronous JSON-line bridge through `invoke_agent`; the runner is the Deno entry; the library (handles by reference, one function per tactic) runs INSIDE the sandbox and is sent in the `init` frame. No model-visible endpoint yet |
 | `engine/processor.py` | MathProcessor, Calculator — legacy fixed-point iteration engine |
 | `engine/notation.py` | Symbol, Func, Notation — DAG representation |
 | `engine/replicator.py` | Base class for graph walking (visitor pattern) |
@@ -279,6 +280,40 @@ Two layers coexist:
   tactics. Over-budget skills are dropped WHOLE and reported; measured
   2026-08-16, `integration` renders at 14281 characters and `equations` at
   10272, so a preload budget must be sized against the library's real units.
+- The **script sandbox** (`engine/script_sandbox.py`) is the third sandbox
+  and stays its own process: the plot sandbox holds network and write
+  grants, the TikZ renderer `--allow-env`, and neither may ever run a script
+  cell. Its flags are `--quiet --no-prompt --cached-only --deny-import
+  --allow-read=<cached pyodide package>` and NOTHING else (pinned by test,
+  against the live process's argv too); scrubbed env, own process group,
+  RLIMIT_CPU. The grant list is the boundary — hiding host objects is not
+  one, and every frame from the sandbox is a hostile REQUEST: a call goes
+  through `tactic_registry.invoke_agent` unchanged (a handle crosses as its
+  reference; the host resolves nothing itself), and the `run_cell` reply is
+  built from the kernel's records (steps read back by id, the host's own
+  refusal log) — only printed text, variable names and the error text come
+  from the sandbox, and claimed variable references are re-resolved. A frame
+  that is not one JSON object on one line, or does not carry exactly the
+  next `seq`, kills the process; so do the idle limit (engine time inside a
+  call does not count), the memory watchdog and the frame cap. Steps stay,
+  variables go, the next cell starts fresh (`step("s12")` rebuilds a
+  handle). Stop closes the session FIRST, then kills. Nothing in the kernel
+  inspects cell source. LANDMINES, each measured: Pyodide's default
+  `input()` reads fd 0 — the kernel's frames — so the runner hands it EOF;
+  Deno GRANTS the `import` permission by default (measured inside a cell:
+  `granted`), so with `--cached-only` alone a module already in the user's
+  global Deno cache would still load — `--deny-import` refuses remote
+  `import()` by permission, `--cached-only` stays as the second lock, and
+  the runner's own `npm:pyodide` specifier is not governed by it; RLIMIT_CPU is set through `/bin/sh -c 'ulimit -t'` because
+  `preexec_fn` is unsafe in a threaded kernel, and Pyodide's start-up alone
+  costs about 2 s of CPU (parallel wasm compile); a 1 GB `bytearray`
+  succeeds inside wasm, so the watchdog reads the child's resident size
+  from the OS (libproc on macOS, procfs on Linux, `ps` last) — no `psutil`
+  dependency; a forged `done` cannot be told from the runner's, so before
+  each cell the host requires the process to be quiet, and frames a cell
+  sent after its done are never served when caught there. The limits are
+  PROPOSED defaults the user has not confirmed (60 cells and 250 tactic
+  calls per run, 60 per cell, 10 s idle, 1 GiB resident).
 - Core code is fair game: when a fix belongs in the parser grammar, lexer,
   writer, comparer, or replicator, make it there rather than layering
   workarounds. After grammar changes: regenerate the tables, check
@@ -373,6 +408,7 @@ pytest engine/unittests_routes.py                   # strategy route records
 pytest engine/unittests_nudge.py                    # stop-reason nudge
 pytest engine/unittests_prewarm.py                  # context-preparation stage
 pytest engine/unittests_cell_input.py               # cell readings and rendered input
+pytest engine/unittests_script.py                   # script sandbox (skips without Deno/Pyodide)
 TOYMATH_LIVE_TESTS=1 pytest engine/unittests_do.py  # + live OpenRouter test
 ```
 

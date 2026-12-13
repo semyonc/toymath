@@ -44,6 +44,7 @@ graphs, then render a new LaTeX result.
 | `engine/tactic_skills.py` | Discovers committed domain skills and appends exact registry-generated tactic interfaces when loaded |
 | `engine/ledger.py` | Persists steps/claims, checks chain continuity, renders, and delegates replay to the registry |
 | `engine/agent_do.py` | Stable `load_skill`/`run_tactic` tool surface plus ledger controls; no per-tactic function tools |
+| `engine/script_sandbox.py` | Script cells: one sandboxed Pyodide process per run (`script_runner.mjs`, library `script_library.py`) whose every tactic call is served by `invoke_agent`; no model-visible endpoint yet |
 | `toymath_cli.py` | Registry-generated positional tactic CLI plus explicit ledger/discovery commands |
 | `engine/polyrat.py` | Canonical rational-function core used by algebraic primitives |
 
@@ -412,6 +413,96 @@ is refused. The special output type `derivation` means the checked chain is
 the artifact and cannot be spliced as a value. These boundary types do not
 invent new mathematical judgments—a classification such as maximum/minimum
 still requires its own notation and mechanically checked tactic.
+
+## Script cells: the sandbox bridge
+
+A script cell is Python in which every tactic is a function returning a
+handle to a recorded step. `engine/script_sandbox.py` (`ScriptHost`) runs it
+in a separate Deno + Pyodide process, one per run, so variables persist
+between cells; `engine/script_runner.mjs` is the Deno entry and
+`engine/script_library.py` the library the cell sees. The library is sent in
+the `init` frame, because the process cannot read the engine directory. No
+model-visible tool calls it yet: wiring `run_cell` into the `do!` surface is
+a separate, gated change.
+
+The bridge is synchronous JSON lines: fd 0 carries `init`, `cell` and
+`reply` frames from the kernel; fd 1 carries the cell's requests (`call`,
+`select`, `describe`, `answer`, `skill`, `note`, `ping`) and one `done`;
+fd 2 only loader chatter. A request blocks the cell's Python until its
+reply, so a tactic call in the middle of a cell is an ordinary call.
+
+Trust, in the order it is enforced:
+
+- **The grant list is the boundary.** `--quiet --no-prompt --cached-only
+  --deny-import --allow-read=<the cached pyodide package>` and nothing
+  else: no network, write, environment, subprocess or system grant, and
+  remote `import()` denied by name because Deno grants it by default. The environment is
+  scrubbed, the process has its own process group (Jupyter's Interrupt
+  signals the kernel's whole group) and a CPU-time cap. It shares no
+  process or grant list with the figure sandboxes. Pyodide's `js` module
+  reaches every Deno API, so hiding host objects is not a boundary.
+- **Every frame is a request.** A `call` is served by
+  `tactic_registry.invoke_agent`, the function `run_tactic` calls, so skill
+  gating, the session lock, recording, refusal accounting and the decision
+  tag are one code path with the tool form. A handle crosses as its
+  reference (`@s12`, `@s12.rhs`, `@goal`) and reaches that seam unchanged;
+  the host resolves nothing itself. `select` and `describe` are answered by
+  `references.resolve`/`references.parts`; `answer` goes to `set_result`
+  with the reference. Naming a step is not forging it: an id the ledger
+  does not hold is refused, and a handle whose display text was edited
+  still names the recorded result.
+- **The reply is the kernel's.** `run_cell` returns the steps the cell's
+  requests recorded (read back from the ledger by id, with `refs` and
+  `input_ref`), the host's refusal log, the designation if one was made,
+  and the counts. Only the printed output, the variable names and the error
+  text come from the sandbox; each variable's claimed reference is
+  re-resolved, and dropped if it does not resolve.
+- **Framing is checked, then the process is killed.** A line that is not one
+  JSON object, is longer than 1 MiB, or does not carry exactly the next
+  `seq` (a `done` too, which must also name the running cell) means the
+  bridge is out of step. The idle limit (no frame while the sandbox computes;
+  engine time inside a call does not count), the memory watchdog and the
+  frame cap end a cell the same way. The steps recorded so far stay, the
+  variables go, the reply says both, and the next cell starts a fresh
+  process, where `step("s12")` rebuilds a handle. Step ids are the shared
+  ledger's numbering; nothing assumes a run starts at `s1`.
+- **Stop** closes the session first — `DoSession.close` is the ledger
+  mutation boundary — and then kills the process group. A call that won the
+  session lock is recorded; nothing later is.
+
+What this does not establish. The sandbox's code and the cell's code share
+one interpreter, so a cell can impersonate the runner: write frames by hand,
+keep the library's counter in step, forge a `done`. A hand-written frame
+that carries the next `seq` is served, and recorded, as an ordinary checked
+step — it gains nothing a call would not. A forged `done` ends the cell in
+the kernel's eyes with exactly the steps served until then; before the next
+cell the host requires the process to be quiet, so frames the cell sent
+after its `done` are not served when caught there. A frame that arrives
+only after that check is served as a request of the next cell if it
+carries the next `seq`, and kills the process otherwise — either way it is
+one more request through the same seam. Model code also sees the runner's
+path and Deno's executable path (`os.environ['_']`, `Deno.mainModule`,
+`Deno.execPath()`), which reveal the checkout's location; nothing secret is
+reachable.
+
+Limits, all overridable per host (`script_sandbox.Limits`). The first five
+are proposed defaults, not yet confirmed:
+
+| Limit | Default |
+|---|---|
+| cells per run | 60 |
+| tactic calls per run (refused ones included) | 250 |
+| tactic calls per cell | 60 |
+| idle time between two frames | 10 s |
+| resident memory (watchdog, polled every 0.1 s) | 1 GiB |
+| requests of any kind per cell | 600 |
+| CPU time of the process | 600 s |
+
+The memory watchdog reads the child's resident size from the operating
+system (`proc_pid_rusage` on macOS, `/proc` on Linux, `ps` otherwise);
+WebAssembly's own 4 GB ceiling is too late. The CPU cap bounds a spinning
+sandbox whose kernel died under it, since the process group is detached
+from the kernel's.
 
 ## Mathematical representation
 
