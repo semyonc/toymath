@@ -37,7 +37,7 @@ Two layers coexist:
 | `engine/ledger.py` | Step ledger: JSON persistence, assumption accumulation, replay verification |
 | `engine/references.py` | `@s12.rhs`-style references to recorded results: grammar, selectors, and the `refs`/`input_ref` re-resolution that record and replay share; resolved only in `tactic_registry.invoke_agent` |
 | `toymath_cli.py` | Agent-facing CLI; one deterministic JSON object per call |
-| `engine/agent_do.py` | `do!` Jupyter endpoint: session, canonical `ToolBinding` surface (`load_skill`, `run_tactic`, ledger controls), cancellation wiring, result finalizer |
+| `engine/agent_do.py` | `do!` Jupyter endpoint: session, the two canonical `ToolBinding` sets — script form (`run_cell`, `set_open`) for every non-proof run, tool form (`load_skill`, `run_tactic`, ledger controls) for proof mode — cancellation wiring, result finalizer |
 | `engine/agent_backends/` | Provider seam: `base.py` (request/outcome/cancellation/dispatcher), `openrouter.py` (Agents SDK), `codex.py` + `codex_transport.py` (experimental personal Codex) |
 | `engine/agent_config.py` | Notebook-local `AgentRoute`, `backend!` resolution, backend-neutral status |
 | `engine/model_config.py`, `engine/models.yaml` | Notebook-local `model!` selection and configured OpenRouter model/provider endpoints |
@@ -45,7 +45,8 @@ Two layers coexist:
 | `engine/cell_input.py` | Read-only readings of a cell's raw source: how it splits into statements, and what it renders as in the notebook |
 | `engine/expr_commands.py`, `engine/prompt_commands.py` | Composite/inline command resolution; notebook prompt-commands loaded from `commands/*.md` |
 | `engine/plot_sandbox.py` | Sandboxed figure backends for `do!`: Python under Pyodide/Deno (`pyodide_runner.mjs`), TeX under node-tikzjax (`tikz_runner.mjs`) |
-| `engine/script_sandbox.py`, `engine/script_runner.mjs`, `engine/script_library.py` | Script cells: `ScriptHost` owns one persistent Deno + Pyodide process per run and serves each frame of its synchronous JSON-line bridge through `invoke_agent`; the runner is the Deno entry; the library (handles by reference, one function per tactic) runs INSIDE the sandbox and is sent in the `init` frame. No model-visible endpoint yet |
+| `engine/script_sandbox.py`, `engine/script_runner.mjs`, `engine/script_library.py` | Script cells: `ScriptHost` owns one persistent Deno + Pyodide process per run and serves each frame of its synchronous JSON-line bridge through `invoke_agent`; the runner is the Deno entry; the library (handles by reference, one function per tactic) runs INSIDE the sandbox and is sent in the `init` frame |
+| `engine/script_form.py` | The script form, the agent surface of every non-proof run: its prompt (rules + registry-generated function reference), the kernel-built reply after each cell, and the per-run `CellRunner` that owns the run's `ScriptHost` |
 | `engine/processor.py` | MathProcessor, Calculator — legacy fixed-point iteration engine |
 | `engine/notation.py` | Symbol, Func, Notation — DAG representation |
 | `engine/replicator.py` | Base class for graph walking (visitor pattern) |
@@ -314,6 +315,53 @@ Two layers coexist:
   sent after its done are never served when caught there. The limits are
   PROPOSED defaults the user has not confirmed (60 cells and 250 tactic
   calls per run, 60 per cell, 10 s idle, 1 GiB resident).
+- The **script form** (`engine/script_form.py`) is the agent surface of
+  every run that is not a proof: `do!`, every committed command, and each
+  inline command of a composite cell. There is NO switch — no notebook
+  command, no environment variable. The model sees `run_cell` and `set_open`
+  (plus `plot`/`tikz` where they resolved); the run owns one `ScriptHost`
+  through `CellRunner`, created for the run, wired to its cancellation and
+  closed on every exit path. A machine where the sandbox cannot start REFUSES
+  the cell up front with the reason and the install line; it never falls
+  back. The tool form survives for exactly two uses: proof-mode runs
+  (`claim`/`conclude` have no script counterpart yet — the tool prompt's byte
+  pin and size cap still bind it), and the unported offline tests that drive
+  `run_tactic`, which set the private `agent_do._NON_PROOF_FORM` through
+  `unittests_do.tool_form_for_module` in `setUpModule` (four modules). Do not
+  add a user-reachable way back. The prompt carries the core skill's
+  measured sections (Core workflow, Decisions, Trust rules) rendered from
+  the same SKILL.md (`tactic_skills.section_markdown`) and the do!-mode rules
+  in the script dialect (`SCRIPT_DO_RULES`); a test names every rule by a
+  phrase. Those core sections now sit in BOTH forms' always-on prompts, so a
+  sentence added to them is paid against both pins and both 10,000-character
+  caps. It lists only the core functions, plus the skill catalog: a subject's
+  functions arrive with its skill. It appends the route and preload
+  blocks exactly as the tool form does, so prewarm, route delivery and the
+  stop nudge are unchanged; its per-run line states `problem`'s text (and
+  `.rows()`/`.lhs` for a system/relation) or says it is None. A skill's
+  generated interface renders as script-form signatures for a script run
+  (`tactic_skills.render(..., surface='script')`, one builder:
+  `tactic_registry.usage(spec, 'script')`); the SKILL.md prose is not
+  rewritten. The reply after a cell is built in the kernel from the host's
+  record: steps, caught refusals, the error, ONLY new or changed variables,
+  the printed tail with explicit numbers when cut, a loaded skill's full text
+  (from `skills_loaded`, never from printed output — the pilot discarded 7 of
+  9 returned skill texts), and an accepted answer. LANDMINES, each measured:
+  the registry's refusals speak the tool form (`usage: limit_evaluate EXPR
+  VALUE [ASSUMING]`, `call load_skill(...)`) and tests pin them, so the host
+  re-spells every refusal in `script_sandbox.script_dialect` where it builds
+  the frame — the cell's exception, the refusal log and the reply then agree;
+  translating only the reply would leave the cell's own `print(exc)` in the
+  other dialect. Emscripten seeds the interpreter's environment with `_` = the
+  runner's path, and `Deno.mainModule`/`Deno.execPath()` stay readable (not a
+  boundary), so the runner clears `_` and the kernel redacts the home and
+  checkout paths from all cell-originated reply text, each piece BEFORE it is
+  shortened (a cut must not leave half a path). Tracing: with it on, the host
+  opens one `tactic:<name>` observation per served call, nested under the
+  cell's span with NO context passed by hand — the host serves a cell's
+  frames on the thread that called `run_cell`, where the Agents SDK's
+  function span (carried by `asyncio.to_thread`) or Codex's `tool:run_cell`
+  is already current. Serving frames on any other thread would orphan them.
 - Core code is fair game: when a fix belongs in the parser grammar, lexer,
   writer, comparer, or replicator, make it there rather than layering
   workarounds. After grammar changes: regenerate the tables, check
@@ -409,6 +457,7 @@ pytest engine/unittests_nudge.py                    # stop-reason nudge
 pytest engine/unittests_prewarm.py                  # context-preparation stage
 pytest engine/unittests_cell_input.py               # cell readings and rendered input
 pytest engine/unittests_script.py                   # script sandbox (skips without Deno/Pyodide)
+pytest engine/unittests_script_form.py              # script form end to end (sandbox tests skip without it)
 TOYMATH_LIVE_TESTS=1 pytest engine/unittests_do.py  # + live OpenRouter test
 ```
 

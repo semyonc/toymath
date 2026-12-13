@@ -216,6 +216,12 @@ def tool_error_message(dispatcher, fargs):
     if getattr(fargs, 'kind', None) != 'tool_not_found':
         return fargs.default_message
     spec = tactic_registry.BY_NAME.get(fargs.tool_name)
+    if spec is not None and 'run_cell' in dispatcher.names:
+        # the script form: tactics are functions inside a cell
+        return (f"'{fargs.tool_name}' is a tactic, not a tool. Call it as "
+                f"the function {fargs.tool_name}(...) inside a run_cell "
+                f"cell (skill('{spec.skill}') first if that skill is not "
+                f"loaded).")
     if spec is not None:
         return (f"'{fargs.tool_name}' is a tactic, not a tool. Call "
                 f"run_tactic with tactic='{fargs.tool_name}' and its "

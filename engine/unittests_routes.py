@@ -23,6 +23,21 @@ import ledger as ledger_module                                     # noqa: E402
 import primitives                                                  # noqa: E402
 import strategy_routes                                             # noqa: E402
 import tactic_registry                                             # noqa: E402
+from unittests_do import tool_form_for_module                      # noqa: E402
+
+
+#: The tests here drive `run_tactic` through scripted backends: they keep the
+#: tool form through the test-side setting rather than being ported.
+_TOOL_FORM = tool_form_for_module()
+
+
+def setUpModule():
+    _TOOL_FORM.start()
+
+
+def tearDownModule():
+    _TOOL_FORM.stop()
+
 
 FIXTURE = 'indefinite-reduction-boundary-v1'
 ROUTE = 'indefinite-reduction-with-boundary-term'

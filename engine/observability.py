@@ -279,10 +279,17 @@ def capture_context():
 @contextlib.contextmanager
 def child_span(name, context=None, input=None, metadata=None,
                as_type='tool'):
-    """One nested observation, for backends the instrumentor cannot see.
+    """One nested observation, for what the instrumentor cannot see.
 
-    A no-op yielding None when tracing is inactive. Not used on the
-    Agents-SDK path, where the instrumentor already emits tool spans.
+    A no-op yielding None when tracing is inactive. Two users: the Codex
+    backend's tool calls (the instrumentor only sees Agents-SDK runs; their
+    worker threads pass `context`), and on EVERY backend the tactic calls a
+    script cell makes, which `ScriptHost._serve` traces under the current
+    context - the cell's own span (the Agents SDK's function span, or
+    Codex's `tool:run_cell`), so it passes no `context`. On the Agents-SDK
+    path the instrumentor still emits the tool spans themselves.
+    A failure opening or closing the observation is downgraded to a debug
+    log: the traced call always runs.
     """
     client = _state['client']
     if not _state['active'] or client is None:
@@ -308,6 +315,9 @@ def child_span(name, context=None, input=None, metadata=None,
     finally:
         try:
             stack.close()
+        except Exception:  # closing must not break the call it traced
+            log.debug('child_span could not close its observation',
+                      exc_info=True)
         finally:
             _detach(token)
 

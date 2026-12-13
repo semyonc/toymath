@@ -306,7 +306,7 @@ do not fit what you actually see, say so in a `comment` and load your own.
 
 
 def preload_markdown(skills, budget=PRELOAD_BUDGET,
-                     root=tactic_skills.SKILL_ROOT):
+                     root=tactic_skills.SKILL_ROOT, surface='agent'):
     """Render selected skills exactly as `load_skill` would, within budget.
 
     Returns `(markdown, loaded_names, dropped_names)`. The bodies come from
@@ -317,13 +317,16 @@ def preload_markdown(skills, budget=PRELOAD_BUDGET,
     generated interface section is missing while its strategy prose still
     promises the tactic. A drop is REPORTED, not swallowed: it is the one
     outcome where the selection was right and the run did not get it.
+    `surface` is the dialect of each body's generated interface section:
+    `agent` for the tool form, `script` for the script form - the same
+    choice the script form's mid-run `skill()` reply makes.
     """
     blocks, loaded, dropped, spent = [], [], [], 0
     for name in skills:
         if name in ALWAYS_PRESENT:
             continue
         try:
-            body = tactic_skills.render(name, root)
+            body = tactic_skills.render(name, root, surface)
         except (ValueError, OSError):
             continue
         block = f'### {name}\n\n{body.strip()}'

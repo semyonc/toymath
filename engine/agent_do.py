@@ -1213,13 +1213,71 @@ TOOL_NAMES = ('load_skill', 'run_tactic', 'comment', 'claim', 'conclude',
               'set_result', 'set_open')
 FIGURE_TOOL_NAMES = ('plot', 'tikz')
 
+#: the two forms of a run. The TOOL form is the seven tools above, one
+#: tactic per call; the SCRIPT form is Python cells in which every tactic is
+#: a function returning a handle (`script_form`, `script_sandbox`). Both
+#: write the ledger through `tactic_registry.invoke_agent`.
+TOOL_FORM = 'tools'
+SCRIPT_FORM = 'script'
+FORMS = (TOOL_FORM, SCRIPT_FORM)
+
+#: The form of every run that is not in proof mode. There is no switch: a
+#: notebook cannot reach this, and no environment variable reads it. The
+#: tool form survives for exactly two uses - proof-mode runs (`claim` and
+#: `conclude` have no script counterpart yet), and the existing offline
+#: tests that drive `run_tactic` through scripted backends, which set this
+#: one attribute for their module (`unittests_do.tool_form_for_module`)
+#: instead of being ported. Anything else that reads or writes it is a bug.
+_NON_PROOF_FORM = SCRIPT_FORM
+
+
+def _run_form(form, proof_goal):
+    """The form this run runs in, or a refusal - before anything is spent.
+
+    A proof-mode run is always the tool form. Every other run is the script
+    form (`form` is an internal override, never reachable from a notebook),
+    and on a machine where the script sandbox cannot start it is refused
+    with the reason and how to install what is missing - there is no silent
+    fallback to the tool form.
+    """
+    if form is not None and form not in FORMS:
+        raise DoAgentError(f'unknown form {form!r}; use {TOOL_FORM!r} or '
+                           f'{SCRIPT_FORM!r}')
+    if proof_goal is not None:
+        if form == SCRIPT_FORM:
+            raise DoAgentError(
+                'a proof-mode run runs only in the tool form: the script '
+                'form has no claim/conclude yet')
+        return TOOL_FORM
+    form = _NON_PROOF_FORM if form is None else form
+    if form != SCRIPT_FORM:
+        return form
+    import script_sandbox
+    reason = script_sandbox.unavailable_reason()
+    if reason is not None:
+        raise DoAgentError(script_unavailable_message(reason))
+    return form
+
+
+def script_unavailable_message(reason):
+    """The refusal an agent cell gets when the script sandbox cannot start:
+    the reason, and the whole install instruction (prove! cells are not
+    affected - they still run in the tool form)."""
+    import script_sandbox
+    return (f'this agent cell runs its derivation as Python cells in the '
+            f'script sandbox, which cannot start here: {reason}. To install '
+            f'it: `brew install deno`, then fetch Pyodide once with '
+            f'`deno cache npm:pyodide@{script_sandbox.PYODIDE_VERSION}`. '
+            f'prove! cells do not need it.')
+
+
 _JSON_TYPES = {
     str: {'type': 'string'},
     list[str]: {'type': 'array', 'items': {'type': 'string'}},
 }
 
 
-def make_tool_bindings(session):
+def make_tool_bindings(session, form=None, runner=None):
     """The canonical, backend-neutral tool surface for one run.
 
     Every provider adapter converts *these* records - name, description,
@@ -1227,14 +1285,31 @@ def make_tool_bindings(session):
     into showing the model different tools. The bindings close over
     `make_api(session)`; the generated tactic-name adapters in that API stay
     internal compatibility helpers and never become model-visible.
+
+    `form` is TOOL_FORM (the seven tools; the default HERE only, for the
+    compatibility helpers - `run_instruction` always passes the run's
+    resolved form, which is SCRIPT_FORM unless the run is a proof) or
+    SCRIPT_FORM:
+    `run_cell` and `set_open`, plus the figure tools when their sandboxes
+    resolved. `set_open`, `plot` and `tikz` are the same bindings in both
+    forms. A script-form `runner` (`script_form.CellRunner`) is owned by the
+    run that passes it; without one a runner with a fresh, not yet started
+    host is made here (the sandbox process starts at the first cell).
     """
     api = make_api(session)
-    names = list(TOOL_NAMES)
+    if (form or TOOL_FORM) == SCRIPT_FORM:
+        if runner is None:
+            import script_form
+            runner = script_form.CellRunner(session)
+        bindings = [_binding(runner.binding_function()),
+                    _binding(api['set_open'])]
+    else:
+        bindings = [_binding(api[name]) for name in TOOL_NAMES]
     if session.plot_backend is not None:
-        names.append('plot')
+        bindings.append(_binding(api['plot']))
     if session.tikz_backend is not None:
-        names.append('tikz')
-    return tuple(_binding(api[name]) for name in names)
+        bindings.append(_binding(api['tikz']))
+    return tuple(bindings)
 
 
 def make_tools(session):
@@ -1395,7 +1470,7 @@ def run_instruction(instruction, ledger=None, on_step=None, model=None,
                     plot_backend=None, proof_goal=None, tikz_backend=None,
                     model_name=None, providers=(), chain_goal=None,
                     budget=None, grace_period=None, backend=None, route=None,
-                    prewarm=None):
+                    prewarm=None, form=None):
     """Run one do! instruction through the agent.
 
     Returns {ok, status, steps, assumptions, premises, final_result,
@@ -1412,6 +1487,13 @@ def run_instruction(instruction, ledger=None, on_step=None, model=None,
     it follows `TOYMATH_PREWARM`. With it off, the executor's initial
     developer instructions are byte-identical to what they were before the
     stage existed.
+    Every run that is not in proof mode is a SCRIPT-form run: the model
+    writes Python cells (`run_cell`) that the script sandbox runs, and on a
+    machine where that sandbox cannot start the run is refused up front with
+    the reason (DoAgentError) - never moved to the tool form. A proof-mode
+    run (`proof_goal`) is the TOOL form. `form` is an internal override, not
+    a user setting; a script-form run's result also carries `form` and
+    `script` (cells, calls, refusals, a per-cell log).
     `premises` are the inputs no recorded step of this run produced — the
     boundary of what it checked. An entry carrying `derived_from` is NOT a
     stated premise: it is a structural member (a system row, a conjunct) of
@@ -1436,6 +1518,9 @@ def run_instruction(instruction, ledger=None, on_step=None, model=None,
     `partial_result`.
     """
     prewarm = context_prewarm.enabled() if prewarm is None else bool(prewarm)
+    # decided once, here, before anything is spent: a run that cannot run in
+    # its form refuses now, never after a preparation call
+    form = _run_form(form, proof_goal)
     if route is not None:
         # notebook-local routing: backend, model, and provider order travel
         # together so a run cannot mix one backend with another's model
@@ -1466,15 +1551,24 @@ def run_instruction(instruction, ledger=None, on_step=None, model=None,
     backend = resolve_backend(backend=backend, model=model,
                               model_name=model_name, providers=providers,
                               max_turns=max_turns)
+    runner = None
+    if form == SCRIPT_FORM:
+        # The run owns one sandbox host, wired to its cancellation: Stop
+        # closes the session FIRST, then kills the process. No process
+        # starts until the first cell.
+        import script_form
+        runner = script_form.CellRunner(session, cancellation=cancellation)
     dispatcher = ToolDispatcher(
-        make_tool_bindings(session), cancellation, budget=budget,
-        serialize=getattr(backend, 'serialize_tools', False))
+        make_tool_bindings(session, form=form, runner=runner), cancellation,
+        budget=budget, serialize=getattr(backend, 'serialize_tools', False))
     # Shape matching happens BEFORE the backend starts: a matching record
     # rides the initial developer instructions. Never authority — steering
     # only, and `match` swallows its own failures so a malformed route file
     # can never take a derivation down.
     matched = strategy_routes.match(instruction)
     trace_metadata = {'mode': 'prove' if proof_goal is not None else 'do'}
+    if form == SCRIPT_FORM:
+        trace_metadata['form'] = SCRIPT_FORM
     if matched:
         trace_metadata['strategy_routes'] = ','.join(
             route['id'] for route in matched)
@@ -1491,16 +1585,19 @@ def run_instruction(instruction, ledger=None, on_step=None, model=None,
         # Stop pressed during preparation: the executor is never started, and
         # the cell ends as a clean interrupted run with nothing recorded.
         session.close(cancellation.reason or USER)
+        if runner is not None:
+            runner.close(cancellation)
         observability.flush()
-        return _with_route_metadata(
+        return _with_form_metadata(_with_route_metadata(
             finalize_session(
                 session,
                 agent_base.AgentOutcome(
                     status=agent_base.status_for_reason(cancellation.reason)),
                 max_turns=max_turns),
-            matched, selection, (), ())
+            matched, selection, (), ()), runner)
     preload, preloaded, dropped = context_prewarm.preload_markdown(
-        selection.skills)
+        selection.skills,
+        surface='script' if form == SCRIPT_FORM else 'agent')
     # a preloaded subject is loaded: its tactics must run without the
     # executor first calling load_skill for content it already has
     session.loaded_skills.update(preloaded)
@@ -1513,45 +1610,71 @@ def run_instruction(instruction, ledger=None, on_step=None, model=None,
             route['id'] for route in delivered)
     if preloaded:
         trace_metadata['preloaded_skills'] = ','.join(preloaded)
-    request = AgentRequest(
-        instruction=instruction,
-        developer_instructions=build_prompt(
+    if form == SCRIPT_FORM:
+        developer_instructions = script_form.build_prompt(
+            plotting=session.plot_backend is not None,
+            tikz=session.tikz_backend is not None,
+            routes=delivered, preload=preload, preloaded=preloaded,
+            goal=session.chain_goal)
+    else:
+        developer_instructions = build_prompt(
             plotting=session.plot_backend is not None,
             tikz=session.tikz_backend is not None,
             prove_mode=proof_goal is not None,
             proof_claim_id=(session.proof_claim_id or 'c1'),
-            routes=delivered, preload=preload, preloaded=preloaded),
+            routes=delivered, preload=preload, preloaded=preloaded)
+    request = AgentRequest(
+        instruction=instruction,
+        developer_instructions=developer_instructions,
         dispatcher=dispatcher,
         cancellation=cancellation,
         model=model_name,
         budget=budget,
         trace_metadata=trace_metadata)
-    handle = backend.start(request)
-    # One place decides what cancellation means, whoever noticed first: the
-    # kernel thread on Stop, or a tool worker that ran out of budget. The
-    # session closes BEFORE the provider is asked to stop, so no tool call
-    # racing the interrupt can still append a step.
-    cancellation.add_listener(
-        lambda reason: (session.close(reason), handle.cancel(reason)))
     try:
-        outcome = wait_interruptibly(handle, cancellation,
-                                     grace_period=grace_period,
-                                     budget=budget)
-    except KeyboardInterrupt:
-        # Stop landed in the narrow window between starting the run and
-        # entering the wait; the run is still ours to contain, and the
-        # notebook must not be handed a live worker with an open session
-        session.close(USER)
-        handle.cancel(USER)
-        outcome = wait_interruptibly(handle, cancellation,
-                                     grace_period=grace_period,
-                                     budget=budget)
+        handle = backend.start(request)
+        # One place decides what cancellation means, whoever noticed first:
+        # the kernel thread on Stop, or a tool worker that ran out of budget.
+        # The session closes BEFORE the provider is asked to stop, so no tool
+        # call racing the interrupt can still append a step.
+        cancellation.add_listener(
+            lambda reason: (session.close(reason), handle.cancel(reason)))
+        try:
+            outcome = wait_interruptibly(handle, cancellation,
+                                         grace_period=grace_period,
+                                         budget=budget)
+        except KeyboardInterrupt:
+            # Stop landed in the narrow window between starting the run and
+            # entering the wait; the run is still ours to contain, and the
+            # notebook must not be handed a live worker with an open session
+            session.close(USER)
+            handle.cancel(USER)
+            outcome = wait_interruptibly(handle, cancellation,
+                                         grace_period=grace_period,
+                                         budget=budget)
+    finally:
+        # every exit path ends the sandbox: completion, Stop, budget,
+        # failure, and a backend that refused to start at all
+        if runner is not None:
+            runner.close(cancellation)
     if outcome.cancelled:
         session.close(cancellation.reason or USER)
     observability.flush()
     result = finalize_session(session, outcome, max_turns=max_turns)
-    return _with_route_metadata(result, delivered, selection, preloaded,
-                                dropped)
+    return _with_form_metadata(
+        _with_route_metadata(result, delivered, selection, preloaded,
+                             dropped), runner)
+
+
+def _with_form_metadata(result, runner):
+    """A script-form run says so, and what its cells did. Run metadata only,
+    like the route metadata: it gates nothing and enters no step. A
+    tool-form result is returned untouched, so its shape is exactly what it
+    was before the script form existed."""
+    if runner is not None:
+        result['form'] = SCRIPT_FORM
+        result['script'] = runner.metadata()
+    return result
 
 
 def _with_route_metadata(result, delivered, selection, preloaded, dropped):

@@ -153,18 +153,45 @@ class TestSurface(unittest.TestCase):
         self.assertNotRegex(source, r'\bcompile\(')
         self.assertNotRegex(source, r'\bexec\(')
 
-    def test_no_endpoint_yet(self):
-        # session 4 (the model-visible `run_cell`) is the user's gate
+    def test_run_cell_belongs_to_the_script_form_only(self):
+        # the endpoint (`script_form`) adds `run_cell` to the script form's
+        # bindings; the tool form's surface and the internal API are as
+        # they were
         self.assertNotIn('run_cell', agent_do.TOOL_NAMES)
         self.assertNotIn('run_cell', make_api(DoSession()))
         self.assertEqual(agent_do.TOOL_NAMES, (
             'load_skill', 'run_tactic', 'comment', 'claim', 'conclude',
             'set_result', 'set_open'))
+        self.assertEqual(
+            [b.name for b in agent_do.make_tool_bindings(
+                DoSession(), form=agent_do.SCRIPT_FORM)],
+            ['run_cell', 'set_open'])
 
     def test_the_watchdog_can_read_a_resident_size(self):
         size = script_sandbox.resident_bytes(os.getpid())
         self.assertIsNotNone(size, script_sandbox.RESIDENT_READER)
         self.assertGreater(size, 10 << 20)
+
+    def test_the_linux_reader_reads_statm_resident_pages(self):
+        """The procfs reader runs only on Linux; a fake `statm` exercises it
+        on any machine (its second field counts resident pages)."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, '4242'))
+            with open(os.path.join(root, '4242', 'statm'), 'w') as fh:
+                fh.write('183716 25600 4030 2 0 41722 0\n')
+            self.assertEqual(
+                script_sandbox._procfs_read(4242, root=root, page_size=4096),
+                25600 * 4096)
+            self.assertEqual(script_sandbox._procfs_read(4242, root=root),
+                             25600 * os.sysconf('SC_PAGE_SIZE'))
+            # a process that is gone, or a file it cannot parse: no reading,
+            # never an exception inside the watchdog
+            self.assertIsNone(script_sandbox._procfs_read(1, root=root))
+            os.makedirs(os.path.join(root, '7'))
+            with open(os.path.join(root, '7', 'statm'), 'w') as fh:
+                fh.write('garbage\n')
+            self.assertIsNone(script_sandbox._procfs_read(7, root=root))
 
     def test_without_a_sandbox_a_cell_is_unavailable_not_an_error(self):
         host = script_sandbox.ScriptHost(_session(), deno='/nonexistent/deno')
@@ -456,8 +483,8 @@ class TestLibrary(unittest.TestCase):
             'F = integrate_power_rule("x^2", "x")\n'
             'print(F.ref, F.check)')
         self.assertEqual(reply['status'], 'completed', reply)
-        self.assertIn("call load_skill('integration') first",
-                      reply['printed'])
+        # the refusal names the script form's own call
+        self.assertIn("call skill('integration') first", reply['printed'])
         self.assertEqual(reply['skills_loaded'], ['integration'])
         self.assertIn('integration', self.session.loaded_skills)
         self.assertEqual(reply['steps'][0]['op'], 'integrate_power_rule')

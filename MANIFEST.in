@@ -12,7 +12,7 @@ include requirements.txt
 recursive-include kernel_spec *
 
 # Include engine files
-recursive-include engine *.py *.yaml
+recursive-include engine *.py *.yaml *.mjs
 recursive-include labextension *.json *.js
 recursive-include jupyterlab-extension *.json *.ts *.css *.mjs *.md
 prune jupyterlab-extension/node_modules

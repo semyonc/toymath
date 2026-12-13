@@ -65,8 +65,29 @@ account (experimental; see *Choosing an agent backend*):
 do! solve 2x + 3 = 7 for x and verify the candidate
 ```
 
-The runtime no longer exposes one function schema per mathematical tactic.
-It has a stable small surface:
+The runtime never exposes one function schema per mathematical tactic. Every
+agent run that is not a proof — `do!`, every committed command such as
+`int!` or `solve!`, and each inline command of a composite cell — is a
+**script-form** run, and the model sees two tools:
+
+- `run_cell` runs one Python cell in the script sandbox, in which every
+  tactic is a function that returns a handle to the step it recorded
+  (`F = integrate_power_rule(problem, "x")`, `bp.terms()[1]`,
+  `answer(done)`); variables persist between the run's cells;
+- `set_open` ends the run honestly open, with a reason;
+- `plot` and `tikz` appear only when their sandboxes are available.
+
+`skill("limits")` inside a cell loads a subject: its functions run from then
+on and its full guidance, with its function interface, arrives in that
+cell's reply. `note(...)` and `answer(handle)` are the cell-side ledger
+controls. After each cell the model reads a reply the kernel builds from its
+own records — the steps the cell recorded, refusals, what it printed, and
+the variables it created or changed. A machine where the script sandbox
+cannot start (no Deno, or Pyodide not yet cached) refuses an agent cell with
+the reason and the install instruction; it never falls back.
+
+`prove!` cells are the one exception: a proof run is the **tool form**, the
+surface every run had before the script form —
 
 - `load_skill` progressively loads a relevant subject workflow;
 - `run_tactic` invokes an allowlisted registry entry;
@@ -74,7 +95,9 @@ It has a stable small surface:
   giving `comment` an earlier `from_step` records an exploration-only resume
   marker rather than an ordinary note. Its next checked step persists the
   presentation edge, while `set_result` persists the selected final spine;
-- `plot` appears only when the optional sandbox is available.
+- `plot`/`tikz` as above.
+
+The tool form stays until `claim`/`conclude` have script-form counterparts.
 
 Core algebra/checking guidance is always present. Differentiation, equations,
 integration, limits, and finite-operator workflows are loaded only when the
@@ -82,7 +105,9 @@ problem needs them. The virtual loader accepts canonical subjects, bounded
 subject aliases, or an exact tactic name and resolves all of them through the
 static registry. A derivation may load another skill when it crosses a subject
 boundary. This keeps the prompt and tool schemas bounded while the tactic
-library grows.
+library grows. In either form every tactic call reaches the same registry
+seam (`tactic_registry.invoke_agent`), so gating, recording and the oracle are
+one code path.
 
 Each successful call streams a checked step such as:
 
@@ -528,7 +553,12 @@ travel together in a pinned `AgentRoute` (`gpt-5.6-luna` on either backend),
 and tracing and the figure sandboxes are pinned off, so neither
 `OPENROUTER_MODEL` nor `TOYMATH_AGENT_BACKEND` can redirect the run and the
 model sees the same tool set on every machine. Only the credential comes
-from the environment. `TestLiveDefaults` checks that pinning offline,
+from the environment. The live tests in `unittests_do.py` measure the tool
+form: that module (with `unittests_prewarm`, `unittests_routes` and
+`unittests_decisions`) drives `run_tactic` through scripted backends and keeps
+the tool form through one test-side setting
+(`unittests_do.tool_form_for_module`) rather than being ported; script-form
+runs are covered offline by `unittests_script_form.py`. `TestLiveDefaults` checks that pinning offline,
 including that the model id is still a configured endpoint.
 
 The Codex live tests require an already authenticated account and skip rather
@@ -546,6 +576,8 @@ engine/tactic_registry.py  authoritative tactic schemas and dispatch
 engine/tactic_skills.py    progressive SKILL.md discovery/rendering
 engine/ledger.py           record, render, claim closure, and replay
 engine/agent_do.py         do! session, canonical tool bindings, finalizer
+engine/script_form.py      script-form prompt, cell reply, per-run CellRunner
+engine/script_sandbox.py   ScriptHost: the sandboxed Pyodide process per run
 engine/agent_config.py     notebook-local AgentRoute and backend resolution
 engine/agent_backends/     provider seam: cancellation, OpenRouter, Codex
 engine/model_config.py     model! configuration loading and validation

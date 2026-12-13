@@ -1599,6 +1599,13 @@ def validate_provenance(step, seen):
 
 
 def usage(spec, surface='cli'):
+    """The call shape of `spec` on one surface: `cli` and `agent` spell it
+    `name METAVAR [OPTIONAL]...`; `script` spells it as the function the
+    script form's library builds, `name(expr, value, assuming=None)`, in the
+    registry's own argument names (a STEP-valued argument is marked
+    `:STEP`, a variadic one `*`)."""
+    if surface == 'script':
+        return _script_signature(spec)
     argspecs = spec.agent_args if surface == 'agent' else spec.cli_args
     parts = [spec.name]
     for arg in argspecs:
@@ -1609,6 +1616,20 @@ def usage(spec, surface='cli'):
             label = f'[{label}]'
         parts.append(label)
     return ' '.join(parts)
+
+
+def _script_signature(spec):
+    parts = []
+    for arg in spec.agent_args:
+        name = arg.name
+        if 'STEP' in arg.metavar.upper():
+            name += ':STEP'
+        if arg.nargs in ('+', '*'):
+            name = '*' + name
+        elif not arg.required:
+            name += '=None'
+        parts.append(name)
+    return f'{spec.name}({", ".join(parts)})'
 
 
 def public_record(spec):

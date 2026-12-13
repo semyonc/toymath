@@ -65,7 +65,9 @@ Documentation = "https://github.com/semyonc/toymath/blob/main/CLAUDE.md"
 packages = ["engine", "engine.tactics", "engine.agent_backends"]
 
 [tool.setuptools.package-data]
-engine = ["*.py", "models.yaml"]
+# every non-Python file the engine reads at run time, beside its module
+engine = ["*.py", "models.yaml", "strategy_routes.yaml", "script_runner.mjs",
+          "pyodide_runner.mjs", "tikz_runner.mjs"]
 
 [tool.setuptools.data-files]
 "share/jupyter/labextensions/@toymath/model-ui" = [
@@ -84,7 +86,7 @@ python_files = ["unittests.py", "unittests_frac.py",
                 "unittests_tactics.py", "unittests_cell_input.py",
                 "unittests_routes.py", "unittests_prewarm.py",
                 "unittests_nudge.py", "unittests_decisions.py",
-                "unittests_script.py"]
+                "unittests_script.py", "unittests_script_form.py"]
 addopts = "-v --tb=short"
 filterwarnings = [
     "ignore::DeprecationWarning",

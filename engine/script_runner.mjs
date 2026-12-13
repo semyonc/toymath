@@ -65,6 +65,10 @@ const pyodide = await loadPyodide({
   // input() must never read the kernel's frames off fd 0: it sees EOF
   stdin: () => null,
 });
+// Emscripten seeds the interpreter's environment with `_`, the path of this
+// runner: it names the user's home and checkout and is of no use to a cell.
+// (The kernel also redacts host paths from everything a cell's reply shows.)
+pyodide.runPython("import os as _os\n_os.environ.pop('_', None)\ndel _os");
 pyodide.registerJsModule("toymath_host", {
   // one request out, one reply back; the library checks the reply's seq
   call(frame) {

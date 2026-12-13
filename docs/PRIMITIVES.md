@@ -41,10 +41,11 @@ graphs, then render a new LaTeX result.
 | `engine/primitives.py` | Shared parsing/writing, binder/substitution, result-record, and independent numeric-oracle infrastructure |
 | `engine/tactics/*.py` | Static tactic implementations grouped by the same core/subject ownership used by the registry and skills |
 | `engine/tactic_registry.py` | Single allowlist for public names, ledger operations, ordered arguments, skill ownership, CLI generation, agent invocation, replay, and source-provenance validation |
-| `engine/tactic_skills.py` | Discovers committed domain skills and appends exact registry-generated tactic interfaces when loaded |
+| `engine/tactic_skills.py` | Discovers committed domain skills and appends exact registry-generated interfaces when loaded, in the dialect of the run that reads them (`run_tactic` shapes or script-form signatures) |
 | `engine/ledger.py` | Persists steps/claims, checks chain continuity, renders, and delegates replay to the registry |
-| `engine/agent_do.py` | Stable `load_skill`/`run_tactic` tool surface plus ledger controls; no per-tactic function tools |
-| `engine/script_sandbox.py` | Script cells: one sandboxed Pyodide process per run (`script_runner.mjs`, library `script_library.py`) whose every tactic call is served by `invoke_agent`; no model-visible endpoint yet |
+| `engine/agent_do.py` | The do! session and its two tool sets: the script form (`run_cell`, `set_open`) for every non-proof run, and the tool form (`load_skill`/`run_tactic` plus ledger controls) that proof mode still uses; no per-tactic function tools |
+| `engine/script_form.py` | The script form's prompt (rules plus a registry-generated function reference), the kernel-built reply after each cell, and the per-run `CellRunner` that owns the run's `ScriptHost` |
+| `engine/script_sandbox.py` | Script cells: one sandboxed Pyodide process per run (`script_runner.mjs`, library `script_library.py`) whose every tactic call is served by `invoke_agent` |
 | `toymath_cli.py` | Registry-generated positional tactic CLI plus explicit ledger/discovery commands |
 | `engine/polyrat.py` | Canonical rational-function core used by algebraic primitives |
 
@@ -66,22 +67,28 @@ algebra/checking tactics. Subject workflows are separate:
 | limits | [limits](../.claude/skills/toymath/domains/limits/SKILL.md) |
 | finite_operators | [finite sums/products](../.claude/skills/toymath/domains/finite_operators/SKILL.md) |
 
-The always-on prompt contains only core guidance, core signatures, and one-line
-domain descriptions. `load_skill` adds one domain's strategy and a tactic
-interface rendered from the registry. `run_tactic(name, arguments)` accepts an
-ordered string list, validates it against that registry entry, rejects tactics
-whose subject skill is not loaded, and records successful transformations.
+In the tool form (proof mode), the always-on prompt contains only core
+guidance, core signatures, and one-line domain descriptions. `load_skill` adds
+one domain's strategy and a tactic interface rendered from the registry.
+`run_tactic(name, arguments)` accepts an ordered string list, validates it
+against that registry entry, rejects tactics whose subject skill is not
+loaded, and records successful transformations. The script form (every other
+run, see *The script form* below) states the same gate as functions: a cell
+calls `skill("limits")`, and a tactic of an unloaded skill is refused with
+the call that loads it.
 
 This is an SDK-independent simulation of progressive skills, which keeps the
 OpenRouter chat-completions model path. The committed files can later be mapped
 to a native sandbox skill loader without changing tactic authority.
 
-The tool surface is also provider-independent. `make_tool_bindings(session)`
-defines each model-visible tool once — name, description, JSON schema, and
-handler — and a backend adapter converts that record into its own dialect
-(Agents SDK function tools, or Codex app-server `dynamicTools`). Whichever
-provider runs the agent, it sees the same tools, and only allowlisted registry
-calls can append a step. A cancelled run closes the session under its lock:
+The tool surface is also provider-independent. `make_tool_bindings(session,
+form=...)` defines each model-visible tool once — name, description, JSON
+schema, and handler — and a backend adapter converts that record into its own
+dialect (Agents SDK function tools, or Codex app-server `dynamicTools`).
+Whichever provider runs the agent, it sees the same tools — `run_cell` and
+`set_open` in the script form, the seven tool-form tools in proof mode, plus
+the figure tools wherever their sandboxes resolved — and only allowlisted
+registry calls can append a step. A cancelled run closes the session under its lock:
 steps committed before closure remain and still replay, while everything after
 it is refused, so an interrupted cell can never be half-written.
 
@@ -421,9 +428,8 @@ handle to a recorded step. `engine/script_sandbox.py` (`ScriptHost`) runs it
 in a separate Deno + Pyodide process, one per run, so variables persist
 between cells; `engine/script_runner.mjs` is the Deno entry and
 `engine/script_library.py` the library the cell sees. The library is sent in
-the `init` frame, because the process cannot read the engine directory. No
-model-visible tool calls it yet: wiring `run_cell` into the `do!` surface is
-a separate, gated change.
+the `init` frame, because the process cannot read the engine directory. The
+model reaches it through the script form's `run_cell` tool (next section).
 
 The bridge is synchronous JSON lines: fd 0 carries `init`, `cell` and
 `reply` frames from the kernel; fd 1 carries the cell's requests (`call`,
@@ -480,10 +486,14 @@ cell the host requires the process to be quiet, so frames the cell sent
 after its `done` are not served when caught there. A frame that arrives
 only after that check is served as a request of the next cell if it
 carries the next `seq`, and kills the process otherwise — either way it is
-one more request through the same seam. Model code also sees the runner's
-path and Deno's executable path (`os.environ['_']`, `Deno.mainModule`,
+one more request through the same seam. Model code can also read the
+runner's module URL and Deno's executable path (`Deno.mainModule`,
 `Deno.execPath()`), which reveal the checkout's location; nothing secret is
-reachable.
+reachable. The runner clears Emscripten's `_` (the runner's path) from the
+cell's environment, and the kernel redacts the home directory and the checkout
+path (`<home>`, `<toymath>`) from every piece of cell-originated text a reply
+shows — so the model's context does not carry them, though a cell can still
+compute with them.
 
 Limits, all overridable per host (`script_sandbox.Limits`). The first five
 are proposed defaults, not yet confirmed:
@@ -503,6 +513,92 @@ system (`proc_pid_rusage` on macOS, `/proc` on Linux, `ps` otherwise);
 WebAssembly's own 4 GB ceiling is too late. The CPU cap bounds a spinning
 sandbox whose kernel died under it, since the process group is detached
 from the kernel's.
+
+## The script form: the agent surface
+
+Every agent run that is not in proof mode is a script-form run: `do!`, every
+committed `commands/*.md` command, and each inline command of a composite cell
+(`ExprResolver` calls `run_instruction` once per command, so each gets its own
+host). There is no switch — no notebook command and no environment variable
+selects the form. A proof-mode run (`proof_goal`, i.e. `prove!`) is the tool
+form, which stays until `claim` and `conclude` have script-form counterparts.
+
+- **The run owns one host.** `script_form.CellRunner` creates the run's
+  `ScriptHost`, wired to the run's cancellation token (Stop closes the session
+  first, then kills), and `run_instruction` closes it on every exit path:
+  completion, Stop, budget exhaustion, a failed or refused backend start, and
+  a run the preparation stage cancelled. The process starts at the first cell.
+- **No silent fallback.** Before anything is spent, a non-proof run on a
+  machine where the sandbox cannot start is refused (`DoAgentError`) with the
+  reason and the install instruction (`brew install deno`, then
+  `deno cache npm:pyodide@<version>` once). `TOYMATH_SANDBOX=off` still means
+  the figure sandboxes only. A sandbox that dies during a run says
+  `UNAVAILABLE` in that cell's reply and tells the model to call `set_open`.
+- **Two tools.** `run_cell` and `set_open` (plus `plot`/`tikz` where their
+  sandboxes resolved); both backends convert only those bindings, and the
+  adapter-parity and Codex tool-set contract tests hold for both tool sets.
+  Inside a cell the ledger controls are functions: `skill(name)`,
+  `note(text)`, `answer(handle)`.
+- **The prompt.** In order: the script rules; the CORE functions only,
+  rendered from the registry (`tactic_registry.usage(spec, 'script')`) — a
+  subject's functions are refused until it is loaded, so they arrive with
+  its skill instead; the core skill's measured sections (Core workflow,
+  Decisions, Trust rules), rendered from the same SKILL.md the tool form
+  reads (`tactic_skills.section_markdown`, its CLI paragraph left out); the
+  subject-skill catalog, closing with `skill("name")`; the do!-mode rules in
+  the script dialect (`script_form.SCRIPT_DO_RULES`: every rule of the tool
+  form's `_DO_RULES` except the `claim` bullet, which has no meaning in a
+  script run, and the one-call-per-move bullet that cells replace); the
+  figure rules when those tools exist; then the route block and the
+  preloaded skill block, rendered and appended exactly as the tool form
+  appends them — so prewarm, route delivery and the stop-reason nudge are
+  unchanged in meaning. A test names every measured rule by an identifying
+  phrase, so a trim cannot drop one silently. One line varies per run: what
+  `problem` is — the goal's text, and for a system or a relation the
+  selectors that reach its parts (`problem.rows()`, `.lhs`/`.rhs`), or, in a
+  bare `do!`, that `problem` is None. A skill's generated interface section
+  is written as script-form signatures wherever a script run reads it
+  (preloaded, or loaded mid-run), and it ends the skill's text, so no
+  subject function is unreachable; its SKILL.md prose is the same text in
+  both forms, and the rules say how to read its call-by-name examples. Both
+  forms' always-on payloads (prompt plus tool schemas) are pinned in
+  `unittests_prewarm` and held under 10,000 characters: 8,800 for the
+  script form against 9,971 for the tool form.
+- **The reply is the kernel's.** After each cell the model reads, built from
+  `ScriptHost.run_cell`'s record: the steps the cell recorded (read back by
+  id), the refusals it caught, the error that stopped it, the variables it
+  created or changed (not the ones it left alone; a fresh process starts an
+  empty baseline), the tail of what it printed — with the numbers when it was
+  cut ("the last 4000 of 5011 characters") — the full text of a skill it
+  loaded, and an accepted answer. A skill's text never depends on the printed
+  path: it is rendered from `skills_loaded`, whatever the cell did with
+  `skill()`'s return value.
+- **Refusals speak the script form.** The registry's refusals stay worded
+  for the tool form (tests pin them); the host re-spells each one as it
+  turns it into the frame the cell receives (`script_sandbox.script_dialect`):
+  `call skill('limits') first`, `call it as limit_evaluate(expr, value,
+  assuming=None)`, `answer designates ...`. The cell's exception, the host's
+  refusal log and the reply all carry the same text. Nothing is auto-loaded.
+- **Every tactic call is traced.** With tracing on, the host opens one
+  observation per served tactic call (`tactic:<name>`: the arguments as they
+  crossed the bridge, references unresolved, and the step's reference and
+  check or the refusal as the cell received it), nested under the cell's
+  span. No context is passed by hand: the host serves a cell's frames on the
+  thread that called `run_cell`, and that thread's tracing context already
+  is the cell's span — the Agents SDK attaches its function span and
+  `asyncio.to_thread` carries it over; the Codex backend opens
+  `tool:run_cell` as current on its transport worker thread. Observability
+  only, failures downgraded, and nothing is opened with tracing off.
+- **Unchanged.** `chain_goal`, `finalize_session`, the last-step fallback,
+  figure buffering and the cancellation outcomes are the same code in both
+  forms; a script run's result adds `form: "script"` and `script` (cells,
+  tactic calls, refusals, start-up time, a per-cell log).
+
+The tool form remains reachable in two ways only: a proof-mode run, and the
+existing offline tests that drive `run_tactic` through scripted backends,
+which set the private `agent_do._NON_PROOF_FORM` for their module through
+`unittests_do.tool_form_for_module` instead of being ported. `run_instruction`
+also takes an internal `form=` override; nothing a notebook can reach sets it.
 
 ## Mathematical representation
 

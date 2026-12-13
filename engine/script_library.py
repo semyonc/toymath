@@ -22,7 +22,8 @@ manifest):
 * ``Refused`` - raised when the kernel declines; the steps recorded before
   it stay recorded;
 * ``problem`` (a handle to ``@goal``, or None when the run has no goal),
-  ``answer(h)``, ``step("s12")``, ``skill(name)`` (alias ``load_skill``),
+  ``answer(h)``, ``step("s12")``, ``skill(name)`` (alias ``load_skill``;
+  the skill's text arrives in the cell's reply, not as a return value),
   ``note(text, from_step=None)``.
 
 Nothing here is trusted by the kernel. A cell can rewrite every object in
@@ -37,7 +38,9 @@ import sys as _sys
 
 import toymath_host as _host
 
-_MAX_PRINTED = 4000
+# the kernel decides how much of this the model reads, and says when it
+# cuts; this cap only bounds the frame
+_MAX_PRINTED = 16000
 _MAX_ERROR = 600
 _MAX_VARIABLES = 60
 _MAX_LISTED = 30
@@ -264,7 +267,9 @@ def answer(value):
 
 
 def skill(name):
-    """Load a subject skill so its tactics run; returns its text."""
+    """Load a subject skill so its tactics run. The skill's text arrives in
+    the cell's reply, built by the kernel; this returns a short
+    confirmation."""
     reply = _rpc({'t': 'skill', 'name': str(name), 'line': _cell_line()})
     if not reply.get('ok'):
         raise Refused('skill', reply.get('error'))

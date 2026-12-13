@@ -71,6 +71,23 @@ _REAL_CODEX_HOME = None
 #: Tests that care about a value set it explicitly with `mock.patch.dict`.
 _ENV_DEFAULTS = ('TOYMATH_CODEX_MODEL', 'OPENROUTER_MODEL',
                  'TOYMATH_AGENT_BACKEND')
+#: This module's tool-form patcher (see `tool_form_for_module`).
+_TOOL_FORM = None
+
+
+def tool_form_for_module():
+    """A patcher that makes every non-proof run of a test module the TOOL
+    form - for the existing offline tests that drive `run_tactic` through
+    scripted backends, which were not ported to the script form.
+
+    Every agent run that is not in proof mode is a script-form run, and no
+    notebook command or environment variable can change that. This is the
+    one internal way back, on purpose a test-side setting: it patches the
+    private `agent_do._NON_PROOF_FORM` for the module that starts it (in
+    `setUpModule`, stopped in `tearDownModule`), and nothing a notebook can
+    reach reads or writes it.
+    """
+    return mock.patch.object(agent_do, '_NON_PROOF_FORM', agent_do.TOOL_FORM)
 
 
 def setUpModule():
@@ -95,8 +112,11 @@ def setUpModule():
     cleared here and reinstated afterwards.
     """
     global _NO_BROWSER, _SANDBOX_HOME, _CLEARED_ENV, _REAL_CODEX_HOME
+    global _TOOL_FORM
     _NO_BROWSER = mock.patch('webbrowser.open', return_value=False)
     _NO_BROWSER.start()
+    _TOOL_FORM = tool_form_for_module()
+    _TOOL_FORM.start()
     _SANDBOX_HOME = tempfile.mkdtemp(prefix='toymath-test-codex-home-')
     _REAL_CODEX_HOME = os.environ.get(codex_backend.HOME_VAR)
     os.environ[codex_backend.HOME_VAR] = _SANDBOX_HOME
@@ -125,11 +145,22 @@ def _set_codex_home(home):
 def tearDownModule():
     if _NO_BROWSER is not None:
         _NO_BROWSER.stop()
+    if _TOOL_FORM is not None:
+        _TOOL_FORM.stop()
     codex_backend.close_runtime()
     if _SANDBOX_HOME is not None:
         _set_codex_home(_REAL_CODEX_HOME)
         shutil.rmtree(_SANDBOX_HOME, True)
     os.environ.update(_CLEARED_ENV or {})
+
+
+#: The route a test pins when it scripts the OpenRouter backend by patching
+#: `openrouter_backend.build_model`. Without it the shell's AUTO route
+#: resolves from the environment, so such a test passed only where `.env`
+#: held an OpenRouter key and failed on a clean checkout with "no agent
+#: backend is configured" (eight did). The patched model is what runs; no
+#: key is read.
+SCRIPTED_ROUTE = agent_config.AgentRoute(backend=agent_config.OPENROUTER)
 
 
 class ScriptedModel(Model):
@@ -172,6 +203,55 @@ def tool_call(name, args, cid):
     return ResponseFunctionToolCall(type='function_call', name=name,
                                     arguments=json.dumps(args),
                                     call_id=cid, id=cid)
+
+
+def exporting_langfuse(test):
+    """A Langfuse client exporting to memory, for a tracing test.
+
+    OTel allows one global TracerProvider per process, so whether this
+    client's provider is the one the OpenInference instrumentor writes to
+    depends on test order; the exporter subscribes to the effective global
+    provider as well (read the spans through `exported_spans`, which
+    de-duplicates), and that subscription is shut down with the test.
+
+    LANDMINE: Langfuse caches one resource manager per PUBLIC KEY for the
+    life of the process, and `shutdown()` stops its consumer threads without
+    dropping it from the cache - so a client built on a key an earlier test
+    shut down gets that dead manager back (and ignores its own
+    `span_exporter`), and `flush()` then waits forever on a queue nothing
+    drains, or - on the Agents-SDK path, whose spans reach only the dead
+    manager's old exporter - the test sees no spans at all. Measured: a
+    shared 'pk-lf-test' hung the full suite in the script-form tracing tests
+    and failed this module's OpenRouter trace test when it ran second. Each
+    client gets its own key."""
+    import uuid
+
+    import observability
+    from langfuse import Langfuse
+    from opentelemetry import trace as otel_trace
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter)
+    exporter = InMemorySpanExporter()
+    client = Langfuse(public_key=f'pk-lf-test-{uuid.uuid4().hex}',
+                      secret_key='sk-lf-test', tracing_enabled=True,
+                      span_exporter=exporter)
+    provider = otel_trace.get_tracer_provider()
+    if hasattr(provider, 'add_span_processor'):
+        processor = SimpleSpanProcessor(exporter)
+        provider.add_span_processor(processor)
+        test.addCleanup(processor.shutdown)
+    observability._reset_for_tests()
+    test.addCleanup(observability._reset_for_tests)
+    test.addCleanup(client.shutdown)
+    return client, exporter
+
+
+def exported_spans(exporter):
+    """The finished spans, once each (the exporter may be subscribed to two
+    providers that are the same one)."""
+    return list({span.context.span_id: span
+                 for span in exporter.get_finished_spans()}.values())
 
 
 def message(text):
@@ -2611,26 +2691,36 @@ class TestCanonicalToolBindings(unittest.TestCase):
 class TestBackendToolParity(unittest.TestCase):
     """Two backends, one tool surface. Adapters convert; they never define."""
 
-    def _dispatcher(self, **kwargs):
+    def _dispatcher(self, form=None, **kwargs):
         session = DoSession(**kwargs)
         return session, agent_base.ToolDispatcher(
-            agent_do.make_tool_bindings(session),
+            agent_do.make_tool_bindings(session, form=form),
             agent_base.CancellationToken())
 
     def test_both_adapters_advertise_the_same_tools(self):
-        _, dispatcher = self._dispatcher(plot_backend=FakePlotBackend(),
-                                         tikz_backend=FakeTikzBackend())
-        sdk = openrouter_backend.function_tools(dispatcher)
-        codex = codex_backend.dynamic_tools(dispatcher)
-        self.assertEqual([tool.name for tool in sdk],
-                         [tool['name'] for tool in codex])
-        for tool, record in zip(sdk, codex):
-            self.assertEqual(record['type'], 'function')
-            self.assertEqual(tool.description, record['description'])
-            self.assertEqual(tool.params_json_schema, record['inputSchema'])
-            self.assertEqual(sorted(record['inputSchema']['required']),
-                             sorted(record['inputSchema']['properties']))
-            self.assertFalse(record['inputSchema']['additionalProperties'])
+        # in BOTH forms: the script form's `run_cell` is one more canonical
+        # binding, converted by each adapter like every other
+        for form, names in (
+                (agent_do.TOOL_FORM, list(agent_do.TOOL_NAMES)),
+                (agent_do.SCRIPT_FORM, ['run_cell', 'set_open'])):
+            _, dispatcher = self._dispatcher(
+                form=form, plot_backend=FakePlotBackend(),
+                tikz_backend=FakeTikzBackend())
+            sdk = openrouter_backend.function_tools(dispatcher)
+            codex = codex_backend.dynamic_tools(dispatcher)
+            self.assertEqual([tool.name for tool in sdk],
+                             [tool['name'] for tool in codex])
+            self.assertEqual([tool['name'] for tool in codex],
+                             names + ['plot', 'tikz'], form)
+            for tool, record in zip(sdk, codex):
+                self.assertEqual(record['type'], 'function')
+                self.assertEqual(tool.description, record['description'])
+                self.assertEqual(tool.params_json_schema,
+                                 record['inputSchema'])
+                self.assertEqual(sorted(record['inputSchema']['required']),
+                                 sorted(record['inputSchema']['properties']))
+                self.assertFalse(
+                    record['inputSchema']['additionalProperties'])
 
     def test_optional_figure_tools_track_their_backends_in_both(self):
         _, plain = self._dispatcher()
@@ -2651,6 +2741,10 @@ class TestBackendToolParity(unittest.TestCase):
             'load_skill', 'run_tactic', 'comment', 'claim', 'conclude',
             'set_result', 'set_open',
             'message_user.request_user_input'))
+        # the script form's set: its two tools, the same residual
+        _, script = self._dispatcher(form=agent_do.SCRIPT_FORM)
+        self.assertEqual(codex_backend.expected_model_tools(script), (
+            'run_cell', 'set_open', 'message_user.request_user_input'))
 
     def test_a_namespace_is_compared_by_its_members(self):
         # the runtime groups native tools into namespaces the model calls
@@ -5148,12 +5242,9 @@ class TestObservability(unittest.TestCase):
         import httpx
         from agents import (OpenAIChatCompletionsModel,
                             set_tracing_disabled)
-        from langfuse import Langfuse
         from openai import AsyncOpenAI
         from openinference.instrumentation.openai_agents import (
             OpenAIAgentsInstrumentor)
-        from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
-            InMemorySpanExporter)
 
         scripted_responses = []
         for index, turn in enumerate(SOLVE_SCRIPT):
@@ -5203,9 +5294,7 @@ class TestObservability(unittest.TestCase):
                 raise AssertionError('unexpected extra model request')
             return httpx.Response(200, json=scripted_responses.pop(0))
 
-        exporter = InMemorySpanExporter()
-        lf = Langfuse(public_key='pk-lf-test', secret_key='sk-lf-test',
-                      tracing_enabled=True, span_exporter=exporter)
+        lf, exporter = exporting_langfuse(self)
         http_client = httpx.AsyncClient(
             transport=httpx.MockTransport(handle_request))
         openai_client = AsyncOpenAI(
@@ -5221,7 +5310,6 @@ class TestObservability(unittest.TestCase):
             observability._reset_for_tests()
             set_tracing_disabled(True)  # leave the process quiet again
             asyncio.run(openai_client.close())
-            lf.shutdown()
         self.addCleanup(cleanup)
 
         self.assertTrue(observability.setup(client=lf))
@@ -5236,7 +5324,7 @@ class TestObservability(unittest.TestCase):
         self.assertFalse(scripted_responses)
         lf.flush()
 
-        spans = exporter.get_finished_spans()
+        spans = exported_spans(exporter)
         self.assertTrue(spans, 'no spans were exported')
         # one trace for the whole run, rooted at our wrapping observation
         self.assertEqual(len({s.context.trace_id for s in spans}), 1)
@@ -5283,25 +5371,7 @@ class TestObservability(unittest.TestCase):
         # Codex path traces through the provider-neutral seam. Its tool
         # callbacks arrive on transport worker threads, which is exactly
         # where a naive child span would start a second, orphaned trace.
-        from langfuse import Langfuse
-        from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
-            InMemorySpanExporter)
-
-        from opentelemetry import trace as otel_trace
-        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-
-        exporter = InMemorySpanExporter()
-        lf = Langfuse(public_key='pk-lf-test', secret_key='sk-lf-test',
-                      tracing_enabled=True, span_exporter=exporter)
-        # OTel allows one global TracerProvider per process, so whether this
-        # client's provider wins depends on test order; subscribe to the
-        # effective one as well and de-duplicate below
-        provider = otel_trace.get_tracer_provider()
-        if hasattr(provider, 'add_span_processor'):
-            provider.add_span_processor(SimpleSpanProcessor(exporter))
-        observability._reset_for_tests()
-        self.addCleanup(observability._reset_for_tests)
-        self.addCleanup(lf.shutdown)
+        lf, exporter = exporting_langfuse(self)
         # no instrumentor: exactly the Codex-only installation shape
         with mock.patch.object(observability, '_instrument',
                                side_effect=ImportError('no openai-agents')):
@@ -5317,8 +5387,7 @@ class TestObservability(unittest.TestCase):
         self.assertTrue(res['ok'], res.get('error'))
         lf.flush()
 
-        spans = list({span.context.span_id: span
-                      for span in exporter.get_finished_spans()}.values())
+        spans = exported_spans(exporter)
         self.assertTrue(spans, 'no spans were exported')
         # one trace for the whole run, despite the thread hop
         self.assertEqual(len({s.context.trace_id for s in spans}), 1)
@@ -5924,6 +5993,7 @@ class TestMathShellDo(unittest.TestCase):
                             for item in collection.args))
 
     def test_do_cell_streams_and_chains(self):
+        self.shell.route = SCRIPTED_ROUTE
         with mock.patch.object(openrouter_backend, 'build_model',
                                lambda model_name=None: ScriptedModel(
                                    SOLVE_SCRIPT)):
@@ -5944,6 +6014,7 @@ class TestMathShellDo(unittest.TestCase):
         # has to SAY it designated nothing, and say what it compared
         # against. Reuses the goal-disconnected rendering a committed
         # command already produces rather than inventing an outcome.
+        self.shell.route = SCRIPTED_ROUTE
         with mock.patch.object(
                 openrouter_backend, 'build_model',
                 lambda model_name=None: ScriptedModel(
@@ -6045,6 +6116,7 @@ class TestMathShellDo(unittest.TestCase):
                           '$\\sum_{n=1}^{m} \\frac{1}{n}$'}, 'c2')],
             [message('Left open.')],
         ]
+        self.shell.route = SCRIPTED_ROUTE
         with mock.patch.object(openrouter_backend, 'build_model',
                                lambda model_name=None: ScriptedModel(
                                    script)):
@@ -6163,6 +6235,7 @@ class TestMathShellDo(unittest.TestCase):
         ]
         turns = [[c] for c in calls]
         turns.append([message('The indefinite integral is set.')])
+        self.shell.route = SCRIPTED_ROUTE
         with mock.patch.object(openrouter_backend, 'build_model',
                                lambda model_name=None: ScriptedModel(
                                    turns)):
@@ -6198,6 +6271,7 @@ class TestMathShellDo(unittest.TestCase):
                         {'expr': '\\frac {1} {3}x^{3} + C'}, 'c4')],
              [message('done')]],
         ]
+        self.shell.route = SCRIPTED_ROUTE
         with mock.patch.object(openrouter_backend, 'build_model',
                                lambda model_name=None: ScriptedModel(
                                    scripts.pop(0))):
@@ -6661,6 +6735,7 @@ class TestPromptCommandDispatch(unittest.TestCase):
             [tool_call('set_result', {'expr': 'y^{2}+2y+1'}, 'c2')],
             [message('done')],
         ]
+        self.shell.route = SCRIPTED_ROUTE
         with mock.patch.object(openrouter_backend, 'build_model',
                                lambda model_name=None: ScriptedModel(script)):
             self.shell.exec('simplify! (x+1)^2', 17,
@@ -6819,6 +6894,7 @@ class TestPromptCommandDispatch(unittest.TestCase):
         self.assertIn('model! error', self._html())
 
     def test_command_steps_land_in_shared_ledger(self):
+        self.shell.route = SCRIPTED_ROUTE
         with mock.patch.object(openrouter_backend, 'build_model',
                                lambda model_name=None: ScriptedModel(
                                    SOLVE_SCRIPT)):
@@ -7155,6 +7231,7 @@ class TestExprComposite(unittest.TestCase):
     def test_whole_cell_lim_ellipsis_closes_via_sum_tactics(self):
         # the original failing notebook cell, end to end through the shell
         # composite path with a scripted agent (offline)
+        self.shell.route = SCRIPTED_ROUTE
         with mock.patch.object(openrouter_backend, 'build_model',
                                lambda model_name=None: ScriptedModel(
                                    list(LIM_SUM_SCRIPT))):
@@ -7874,6 +7951,27 @@ class TestCodexToolSetContract(unittest.TestCase):
                          json.dumps(body))
         self.assertIn('Use only the client-provided ToyMath dynamic tools',
                       json.dumps(body))
+
+    def test_the_script_form_reaches_the_model_as_its_own_tools(self):
+        # the second expectation: the script form's surface, captured from
+        # the same real runtime - `run_cell` and `set_open` plus the one
+        # reviewed residual, and nothing of the tool form's
+        dispatcher = agent_base.ToolDispatcher(
+            agent_do.make_tool_bindings(DoSession(),
+                                        form=agent_do.SCRIPT_FORM),
+            agent_base.CancellationToken())
+        self.thread = codex_transport.CodexThreadRequest(
+            instruction='Call run_cell once, then stop.',
+            developer_instructions=codex_backend.role_policy(
+                dispatcher.names),
+            dynamic_tools=tuple(codex_backend.dynamic_tools(dispatcher)))
+        tools = self._outgoing_tools(self.transport)
+        self.assertEqual(
+            sorted(tools),
+            sorted(codex_backend.expected_model_tools(dispatcher)),
+            'the effective Codex tool set of the script form changed')
+        self.assertEqual(sorted(tools), sorted((
+            'run_cell', 'set_open', 'message_user.request_user_input')))
 
     def test_a_home_carrying_an_mcp_server_still_offers_only_our_tools(self):
         # a clean temporary home cannot catch inherited MCP configuration.

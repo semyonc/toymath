@@ -20,6 +20,20 @@ import decisions  # noqa: E402
 import tactic_registry  # noqa: E402
 from ledger import Ledger, _decision_hash  # noqa: E402
 from tactics import core as Core  # noqa: E402
+from unittests_do import tool_form_for_module  # noqa: E402
+
+
+#: The tests here drive `run_tactic` through scripted backends: they keep the
+#: tool form through the test-side setting rather than being ported.
+_TOOL_FORM = tool_form_for_module()
+
+
+def setUpModule():
+    _TOOL_FORM.start()
+
+
+def tearDownModule():
+    _TOOL_FORM.stop()
 
 
 def api_for(session):

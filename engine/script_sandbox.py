@@ -53,6 +53,7 @@ import ctypes
 import ctypes.util
 import json
 import os
+import re
 import select
 import signal
 import struct
@@ -199,6 +200,59 @@ def manifest(session):
             'tactics': tactics}
 
 
+def _trace_call(frame):
+    """A tactic call as it crossed the bridge, for its trace observation:
+    the function and its arguments (references stay references)."""
+    args = frame.get('args')
+    if isinstance(args, list):
+        args = [arg if not isinstance(arg, str) else _clip(arg, 1000)
+                for arg in args[:MAX_ARGS]]
+    return {'fn': frame.get('fn'), 'args': args}
+
+
+def _trace_reply(body):
+    """What the host answered: the step's reference and check, a record's
+    text, or the refusal exactly as the cell received it."""
+    if not body.get('ok'):
+        return {'ok': False, 'error': body.get('error')}
+    if 'ref' in body:
+        return {'ok': True, 'ref': body.get('ref'),
+                'latex': _clip(body.get('latex'), 1000),
+                'check': body.get('check')}
+    return {'ok': True,
+            'record': _clip(json.dumps(body.get('record'), default=str,
+                                       ensure_ascii=False), 1000)}
+
+
+def script_dialect(error, tactic=None):
+    """A refusal re-spelled in the script form's own terms.
+
+    The registry and the session API word their refusals for the tool form
+    (`usage: limit_evaluate EXPR VALUE [ASSUMING]`, `call
+    load_skill('limits') first`, `set_result designates ...`), and existing
+    tests pin those strings, so they are left exactly as they are and
+    translated HERE, where the host turns an answer into the frame the cell
+    receives: the exception the cell sees, the host's refusal log and so the
+    kernel-built reply all carry the same script-form text. `tactic` is the
+    function the cell called, when it called one.
+    """
+    text = str(error)
+    text = re.sub(r'\bload_skill\(', 'skill(', text)
+    text = re.sub(r'\bset_result\b', 'answer', text)
+    spec = tactic_registry.BY_NAME.get(tactic) if tactic else None
+    if spec is not None:
+        agent = tactic_registry.usage(spec, 'agent')
+        script = tactic_registry.usage(spec, 'script')
+        text = text.replace(f'usage: {agent}', f'call it as {script}')
+        text = text.replace(f'expected {agent}', f'expected {script}')
+        for arg in spec.agent_args:
+            text = re.sub(rf'\bmissing {re.escape(arg.metavar)}\b',
+                          f'missing argument {arg.name}', text)
+            text = re.sub(rf'(?<![\w.]){re.escape(arg.metavar)} must be',
+                          f'{arg.name} must be', text)
+    return text
+
+
 # ---------------------------------------------------------------------------
 # the memory watchdog's reader: no dependency, no subprocess when avoidable
 # ---------------------------------------------------------------------------
@@ -219,10 +273,15 @@ def _darwin_reader():
     return read
 
 
-def _procfs_read(pid):
+def _procfs_read(pid, root='/proc', page_size=None):
+    """Resident bytes from Linux's `<root>/<pid>/statm` (its second field
+    counts resident pages). `root` and `page_size` exist so the reader can
+    be tested on a machine that has no procfs."""
     try:
-        with open(f'/proc/{pid}/statm', encoding='ascii') as fh:
-            return int(fh.read().split()[1]) * os.sysconf('SC_PAGE_SIZE')
+        with open(os.path.join(root, str(pid), 'statm'),
+                  encoding='ascii') as fh:
+            pages = int(fh.read().split()[1])
+        return pages * (page_size or os.sysconf('SC_PAGE_SIZE'))
     except (OSError, ValueError, IndexError):
         return None
 
@@ -706,11 +765,17 @@ class ScriptHost(object):
             detail = box.kill_detail
         if done is not None:
             error = _clip(done.get('error'), MAX_ERROR_CHARS)
-            return self._reply(
+            printed = done.get('printed')
+            reply = self._reply(
                 cell, ERROR if error else COMPLETED, notes=notes,
                 error=error,
-                printed=_clip(done.get('printed'), MAX_PRINTED_CHARS, True),
+                printed=_clip(printed, MAX_PRINTED_CHARS, True),
                 variables=self._variables(done.get('variables')))
+            if isinstance(printed, str):
+                # measured here, so a reader can say plainly how much of the
+                # printed text it is not showing
+                reply['printed_chars'] = len(printed)
+            return reply
         box.kill(reason, detail)
         reason = box.kill_reason
         detail = box.kill_detail or detail
@@ -741,6 +806,26 @@ class ScriptHost(object):
 
     # -- serving one request ---------------------------------------------------
     def _serve(self, frame, cell):
+        """Serve one request. A tactic call is also one trace observation,
+        nested under the cell's span: the host serves a cell's frames on
+        the thread that called `run_cell`, and on both backends that
+        thread's tracing context IS the cell's span (the Agents SDK's
+        function span, which `asyncio.to_thread` carries over; the Codex
+        backend's `tool:run_cell`). Observability only, and nothing at all
+        when tracing is off."""
+        import observability
+        if frame.get('t') != 'call' or not observability.active():
+            return self._serve_request(frame, cell)
+        name = frame.get('fn')
+        name = name[:80] if isinstance(name, str) else '?'
+        with observability.child_span(
+                f'tactic:{name}', input=_trace_call(frame),
+                metadata={'cell': cell.n, 'seq': frame.get('seq')}) as span:
+            body = self._serve_request(frame, cell)
+            observability.set_output(span, _trace_reply(body))
+        return body
+
+    def _serve_request(self, frame, cell):
         kind = frame['t']
         handler = self._HANDLERS.get(kind)
         started = time.monotonic()
@@ -760,7 +845,8 @@ class ScriptHost(object):
         cell.engine_seconds += time.monotonic() - started
         entry['ok'] = bool(body.get('ok'))
         if not entry['ok']:
-            error = _clip(str(body.get('error')), MAX_ERROR_CHARS)
+            body['error'] = script_dialect(body.get('error'), entry.get('fn'))
+            error = _clip(body['error'], MAX_ERROR_CHARS)
             entry['error'] = error
             refusal = {'request': kind, 'error': error}
             if entry.get('fn'):
@@ -866,7 +952,15 @@ class ScriptHost(object):
         text = self._api['load_skill'](name)
         if text.startswith('Cannot load skill'):
             return {'ok': False, 'error': text}
-        cell.skills.extend(sorted(set(self.session.loaded_skills) - before))
+        new = sorted(set(self.session.loaded_skills) - before)
+        cell.skills.extend(new)
+        if new:
+            # The skill's text is delivered in the cell's REPLY, built in the
+            # kernel from `skills_loaded`, whatever the cell does with this
+            # return value: in the pilot a returned text was discarded by 7
+            # of 9 loads, and a second call only says "already loaded".
+            text = (f'Loaded skill {new[0]!r}: its functions run from now '
+                    'on, and its full guidance is in this cell\'s reply.')
         return {'ok': True, 'text': text}
 
     def _serve_note(self, frame, cell, entry):

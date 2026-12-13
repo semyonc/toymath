@@ -38,6 +38,21 @@ from agent_backends import codex as codex_backend                  # noqa: E402
 from agent_backends import codex_transport                         # noqa: E402
 from ledger import Ledger                                          # noqa: E402
 from unittests_do import ScriptedModel, message, tool_call         # noqa: E402
+from unittests_do import tool_form_for_module                      # noqa: E402
+
+
+#: The tests here drive `run_tactic` through scripted backends: they keep the
+#: tool form through the test-side setting rather than being ported.
+_TOOL_FORM = tool_form_for_module()
+
+
+def setUpModule():
+    _TOOL_FORM.start()
+
+
+def tearDownModule():
+    _TOOL_FORM.stop()
+
 
 ROUTE = 'indefinite-reduction-with-boundary-term'
 
@@ -696,6 +711,33 @@ class TestStageBoundary(unittest.TestCase):
         self.assertEqual(len(prompt), 6901)
         self.assertEqual(payload, 9971)
         self.assertLess(payload, 10000)
+
+    def test_the_script_forms_always_on_payload_is_pinned(self):
+        """The script form's own pin, measured the same way: its rules and
+        the registry's function reference, plus the `run_cell`/`set_open`
+        schemas. One line differs per run - what `problem` is, with the
+        goal's own text - so both variants are pinned. (2026-12-13,
+        session 4. Re-pinned when the prompt took the core skill's measured
+        sections and the do!-mode rules (R1) and its reference shrank to
+        the core functions plus the skill catalog (R2).)"""
+        import json
+        import script_form
+        from agent_backends.openrouter import function_tools
+        tools = function_tools(agent_base.ToolDispatcher(
+            agent_do.make_tool_bindings(agent_do.DoSession(),
+                                        form=agent_do.SCRIPT_FORM)))
+        schemas = sum(len(json.dumps(tool.params_json_schema,
+                                     sort_keys=True))
+                      + len(tool.description or '') for tool in tools)
+        self.assertEqual([tool.name for tool in tools],
+                         ['run_cell', 'set_open'])
+        bare = script_form.build_prompt()
+        given = script_form.build_prompt(goal=r'\int x \, dx')
+        self.assertEqual(len(bare), 8035)
+        self.assertEqual(len(given), 8014)
+        self.assertEqual(len(bare) + schemas, 8800)
+        self.assertEqual(len(given) + schemas, 8779)
+        self.assertLess(len(bare) + schemas, 10000)
 
     def test_the_stage_does_not_spend_the_executors_tool_budget(self):
         recorder = _Recorder(['skills: none\nroute: none', ''])
