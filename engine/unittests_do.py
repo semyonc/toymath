@@ -69,8 +69,8 @@ _REAL_CODEX_HOME = None
 #: developer happens to have configured - a `TOYMATH_CODEX_MODEL` in a working
 #: `.env` failed three routing tests that are about ToyMath's own defaults.
 #: Tests that care about a value set it explicitly with `mock.patch.dict`.
-_ENV_DEFAULTS = ('TOYMATH_CODEX_MODEL', 'OPENROUTER_MODEL',
-                 'TOYMATH_AGENT_BACKEND')
+_ENV_DEFAULTS = ('TOYMATH_CODEX_MODEL', 'TOYMATH_CODEX_EFFORT',
+                 'OPENROUTER_MODEL', 'TOYMATH_AGENT_BACKEND')
 #: This module's tool-form patcher (see `tool_form_for_module`).
 _TOOL_FORM = None
 
@@ -3121,6 +3121,41 @@ class TestCodexExecution(unittest.TestCase):
         self.assertFalse(os.path.abspath(params['cwd']).startswith(
             repository))
         self.assertNotIn('model', params)      # the account's own default
+
+    def test_the_turn_carries_an_effort_only_when_one_was_chosen(self):
+        home = tempfile.mkdtemp(prefix='toymath-codex-home-')
+        self.addCleanup(shutil.rmtree, home, True)
+        _, workdir = codex_backend.ensure_home(home=home)
+        transport = codex_transport.AppServerTransport(
+            binary='/nonexistent', home=home, cwd=workdir)
+        plain = transport.turn_params(codex_transport.CodexThreadRequest(
+            instruction='x', developer_instructions='y'), 't1')
+        # unset: the field is absent, so the model's own default applies
+        self.assertEqual(plain, {'threadId': 't1',
+                                 'input': [{'type': 'text', 'text': 'x'}]})
+        chosen = transport.turn_params(codex_transport.CodexThreadRequest(
+            instruction='x', developer_instructions='y', effort='low'), 't1')
+        self.assertEqual(chosen, dict(plain, effort='low'))
+
+    def test_the_effort_setting_reaches_the_thread_it_runs(self):
+        # the argument, then TOYMATH_CODEX_EFFORT, then nothing at all
+        for env, kwargs, expected, described in (
+                ({}, {}, None, 'codex default'),
+                ({'TOYMATH_CODEX_EFFORT': 'low'}, {}, 'low',
+                 'codex default (low)'),
+                ({'TOYMATH_CODEX_EFFORT': ' medium '}, {}, 'medium',
+                 'codex default (medium)'),
+                ({'TOYMATH_CODEX_EFFORT': 'low'}, {'effort': 'high'}, 'high',
+                 'codex default (high)'),
+                ({'TOYMATH_CODEX_EFFORT': '  '}, {}, None, 'codex default')):
+            transport = codex_transport.TranscriptTransport(
+                [{'message': 'done'}])
+            with mock.patch.dict(os.environ, env):
+                backend = self._backend(None, transport=transport, **kwargs)
+            self.assertEqual(backend.describe_model(), described)
+            res = run_instruction('expand (x+1)^2', backend=backend)
+            self.assertTrue(res['ok'], res.get('error'))
+            self.assertEqual(transport.requests[0].effort, expected, env)
 
     def test_a_refused_request_is_explained_rather_than_dumped(self):
         # Measured (Into.ipynb, `do! plot interval [[2]]`): the model drove
@@ -7918,9 +7953,9 @@ class TestCodexToolSetContract(unittest.TestCase):
         started = transport.request('thread/start',
                                     transport.thread_params(self.thread))
         thread_id = started['thread']['id']
-        turn = transport.request('turn/start', {
-            'threadId': thread_id,
-            'input': [{'type': 'text', 'text': self.thread.instruction}]})
+        turn = transport.request('turn/start',
+                                 transport.turn_params(self.thread,
+                                                       thread_id))
         self.assertTrue(self.seen.wait(30),
                         'the runtime sent no model request')
         transport.interrupt_turn(thread_id, turn['turn']['id'])
@@ -7951,6 +7986,20 @@ class TestCodexToolSetContract(unittest.TestCase):
                          json.dumps(body))
         self.assertIn('Use only the client-provided ToyMath dynamic tools',
                       json.dumps(body))
+
+    def test_a_chosen_effort_is_the_model_requests_reasoning_effort(self):
+        # the setting is only real if the pinned runtime carries it to the
+        # model. Unset, the request names no effort, so the model's own
+        # default applies; chosen, it is the request's reasoning effort.
+        self._outgoing_tools(self.transport)
+        self.assertNotIn('effort',
+                         self.captured['body'].get('reasoning') or {})
+        self.thread = codex_transport.CodexThreadRequest(
+            instruction=self.thread.instruction,
+            developer_instructions=self.thread.developer_instructions,
+            dynamic_tools=self.thread.dynamic_tools, effort='low')
+        self._outgoing_tools(self.transport)
+        self.assertEqual(self.captured['body']['reasoning']['effort'], 'low')
 
     def test_the_script_form_reaches_the_model_as_its_own_tools(self):
         # the second expectation: the script form's surface, captured from
@@ -8117,6 +8166,24 @@ class TestCodexProtocolSchema(unittest.TestCase):
             with self.subTest(params=params):
                 reply = codex_backend.tool_call_result(dispatcher, params)
                 self.assertEqual(self._valid(schema, reply), [])
+
+    def test_the_turn_toymath_starts_is_a_valid_request(self):
+        # with and without the optional reasoning effort, which the schema
+        # types as any non-empty value the model advertises
+        home = tempfile.mkdtemp(prefix='toymath-codex-home-')
+        self.addCleanup(shutil.rmtree, home, True)
+        _, workdir = codex_backend.ensure_home(home=home)
+        transport = codex_transport.AppServerTransport(
+            binary='/nonexistent', home=home, cwd=workdir)
+        schema = self._schema(os.path.join('v2', 'TurnStartParams'))
+        self.assertIn('effort', schema['properties'])
+        for effort in (None, 'low'):
+            with self.subTest(effort=effort):
+                params = transport.turn_params(
+                    codex_transport.CodexThreadRequest(
+                        instruction='x', developer_instructions='y',
+                        effort=effort), 't1')
+                self.assertEqual(self._valid(schema, params), [])
 
     def test_every_thread_item_type_has_been_reviewed(self):
         with open(os.path.join(

@@ -101,6 +101,9 @@ class CodexThreadRequest:
     dynamic_tools: tuple = ()
     model: str | None = None
     cwd: str | None = None
+    #: a reasoning effort the model advertises (`low`, `medium`, ...); None
+    #: leaves the model's own default in force
+    effort: str | None = None
 
 
 @dataclass(frozen=True)
@@ -688,6 +691,19 @@ class AppServerTransport(CodexTransport):
             params['model'] = request.model
         return params
 
+    def turn_params(self, request, thread_id):
+        """The one turn a thread runs. `effort` is the documented per-turn
+        override; it is sent only when chosen, so an unset one leaves the
+        model's own default in force, and the runtime - which knows what
+        each model advertises - is what accepts or refuses the value."""
+        params = {
+            'threadId': thread_id,
+            'input': [{'type': 'text', 'text': request.instruction}],
+        }
+        if request.effort:
+            params['effort'] = request.effort
+        return params
+
     def run_thread(self, request, on_tool_call, on_native_tool=None,
                    on_turn=None):
         queue = self.notifications()
@@ -699,10 +715,8 @@ class AppServerTransport(CodexTransport):
             started = self.request('thread/start',
                                    self.thread_params(request)) or {}
             thread_id = ((started.get('thread') or {}).get('id'))
-            turn = self.request('turn/start', {
-                'threadId': thread_id,
-                'input': [{'type': 'text', 'text': request.instruction}],
-            }) or {}
+            turn = self.request('turn/start',
+                                self.turn_params(request, thread_id)) or {}
             turn_id = ((turn.get('turn') or {}).get('id'))
             if on_turn is not None:
                 on_turn(thread_id, turn_id)

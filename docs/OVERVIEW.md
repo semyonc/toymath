@@ -495,6 +495,9 @@ TOYMATH_AGENT_BACKEND=auto
 # optional, for the experimental Codex backend. Unset, the runtime's own
 # default is used (gpt-6.3-astra with the pinned one); this overrides it.
 TOYMATH_CODEX_MODEL=gpt-5.6-luna
+# optional reasoning effort, a value the model advertises; unset, the
+# model's own default
+TOYMATH_CODEX_EFFORT=low
 TOYMATH_CODEX_HOME=~/.toymath/codex-home
 TOYMATH_SANDBOX=auto
 # optional Langfuse tracing of do! runs (off unless set to on/1/true)

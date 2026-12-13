@@ -76,6 +76,9 @@ PINNED_SDK_VERSION = '0.177.3'
 INSTALL_HINT = 'uv pip install ".[codex]" from the ToyMath checkout'
 HOME_VAR = 'TOYMATH_CODEX_HOME'
 MODEL_VAR = 'TOYMATH_CODEX_MODEL'
+#: the reasoning effort of a run (`low`, `medium`, ...): one of the values
+#: the chosen model advertises. Unset, the model's own default applies.
+EFFORT_VAR = 'TOYMATH_CODEX_EFFORT'
 POLICY_FILE = 'AGENTS.md'
 POLICY_HEADER = '# ToyMath Codex role'
 CONFIG_FILE = 'config.toml'
@@ -902,14 +905,19 @@ class CodexBackend(object):
     #: this narrow surface
     serialize_tools = True
 
-    def __init__(self, model=None, transport=None):
+    def __init__(self, model=None, transport=None, effort=None):
         self.model = model or os.environ.get(MODEL_VAR) or None
+        # like the model: ToyMath hard-codes none, and the runtime - not
+        # ToyMath - knows which values a model advertises
+        self.effort = (effort or os.environ.get(EFFORT_VAR) or '').strip() \
+            or None
         self.transport = transport
 
     def describe_model(self):
         # with no explicit choice, the account's own default is used rather
         # than a model id hard-coded into ToyMath
-        return self.model or 'codex default'
+        model = self.model or 'codex default'
+        return f'{model} ({self.effort})' if self.effort else model
 
     def start(self, request):
         names = tuple(request.dispatcher.names)
@@ -926,7 +934,7 @@ class CodexBackend(object):
             developer_instructions=policy + '\n\n'
             + request.developer_instructions,
             dynamic_tools=tuple(dynamic_tools(request.dispatcher)),
-            model=self.model)
+            model=self.model, effort=self.effort)
         return CodexRunHandle(request, transport, thread).start()
 
 
@@ -946,7 +954,8 @@ class CodexRunHandle(ThreadedRunHandle):
         import observability
         metadata = dict(self.request.trace_metadata or {})
         metadata.update(backend=CodexBackend.name,
-                        model=self.thread.model or 'default')
+                        model=self.thread.model or 'default',
+                        effort=self.thread.effort or 'default')
         with observability.trace_run(self.request.instruction,
                                      metadata=metadata) as span:
             # tool callbacks arrive on transport worker threads, so the

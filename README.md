@@ -329,6 +329,7 @@ written into a notebook, a ledger, or a trace.
 | `TOYMATH_OPENAI_API_KEY` | a placeholder | That endpoint's own credential *(secret)*, if it wants one. `OPEN_ROUTER` is never sent to a redirected endpoint. |
 | `TOYMATH_AGENT_BACKEND` | unset | Forces `openrouter` or `codex`. Outranked only by an explicit `backend!` in the notebook. |
 | `TOYMATH_CODEX_MODEL` | the account's own default | Default model for the Codex backend. ToyMath hardcodes none — the runtime chooses (`gpt-6.3-astra` with the currently pinned one). `model!` overrides it per notebook. |
+| `TOYMATH_CODEX_EFFORT` | the model's own default | Reasoning effort for the Codex backend: one of the values the chosen model advertises (`low`, `medium`, `high`, … — `low` is the lightest, and the default of `gpt-6.3-astra`). ToyMath hardcodes none and passes the value through; the runtime refuses one the model does not offer. |
 | `TOYMATH_CODEX_HOME` | `~/.toymath/codex-home` | ToyMath's dedicated Codex home. Must not be the general one; a directory ToyMath did not create is refused rather than overwritten. |
 | `CODEX_HOME` | `~/.codex` | Read only to know which home to stay out of. ToyMath never reads its contents or its `auth.json`. |
 
